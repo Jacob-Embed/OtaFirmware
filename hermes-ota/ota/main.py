@@ -34,6 +34,7 @@ from .broker import BrokerManager
 from .config import get_settings
 from .image import (
     HEADER_SIZE,
+    override_version,
     split_image,
     validate_payload,
 )
@@ -137,6 +138,10 @@ class StartOtaReq(BaseModel):
 
 class SetBulkTransportReq(BaseModel):
     mode: str      # "http" | "tcp"
+
+
+class OverrideVersionReq(BaseModel):
+    fw_version: str
 
 
 class SerialConnectReq(BaseModel):
@@ -879,6 +884,33 @@ async def firmware_activate(filename: str, user: dict = Depends(get_current_user
     return {"ok": True, "active": filename}
 
 
+# Manual version override (UI-F-34) — only ever safe on an unsigned image: the
+# detached signature covers header bytes || payload, so patching fw_version on
+# a signed image would silently invalidate a signature check without anyone
+# noticing. Dev/unsigned images have no such guarantee to break.
+@app.post("/firmware/{filename}/override-version")
+async def firmware_override_version(filename: str, req: OverrideVersionReq, user: dict = Depends(get_current_user)):
+    if filename not in state.firmware_library:
+        raise HTTPException(404, "not found in library")
+    path = state.firmware_paths[filename]
+    raw = path.read_bytes()
+    try:
+        new_raw = override_version(raw, req.fw_version)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    path.write_bytes(new_raw)
+    header, _payload, _sig = split_image(new_raw)
+    old_version = state.firmware_library[filename].fw_version
+    state.firmware_library[filename] = state.firmware_library[filename].model_copy(
+        update={"fw_version": header.fw_version_str}
+    )
+    info = state.firmware_library[filename]
+    state.push({"type": "firmware", "firmware": info.model_dump()})
+    _push_firmware_library()
+    db.audit("FIRMWARE_VERSION_OVERRIDE", f"file={filename} {old_version} -> {info.fw_version}")
+    return {"ok": True, "fw_version": info.fw_version}
+
+
 @app.delete("/firmware/{filename}")
 async def firmware_delete(filename: str, user: dict = Depends(get_current_user)):
     if filename not in state.firmware_library:
@@ -1010,6 +1042,24 @@ async def ota_start(req: StartOtaReq, user: dict = Depends(get_current_user)):
         raise HTTPException(400, "no boards selected")
 
     fw = state.firmware_library[target_filename]  # local alias
+
+    # ── UI-F-34 — re-validate from disk immediately before every push ──
+    # Metadata was parsed once at upload time; re-read + re-check now so a
+    # push never ships against stale/incorrect cached metadata (e.g. the
+    # stored file was edited or corrupted after upload).
+    path = state.firmware_paths[target_filename]
+    raw = path.read_bytes()
+    try:
+        header, payload, _sig = split_image(raw)
+    except Exception as e:
+        raise HTTPException(409, f"stored firmware file is unreadable — re-upload {target_filename}: {e}")
+    err = validate_payload(header, payload)
+    if err:
+        raise HTTPException(409, f"stored firmware file no longer matches its own metadata — re-upload {target_filename}: {err}")
+    if (header.hw_type, header.fw_version_str, header.image_size, header.signed) != (
+        fw.hw_type, fw.fw_version, fw.image_size, fw.signed,
+    ):
+        raise HTTPException(409, f"stored firmware file changed since upload — re-upload {target_filename} before starting OTA")
 
     # ── SRS R3 — server-side anti-rollback gate ────────────────────────
     # Server-side check stops a rollback BEFORE we waste bandwidth shipping

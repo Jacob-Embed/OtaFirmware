@@ -7,6 +7,7 @@ import {
   FileUp,
   Loader2,
   Network,
+  Pencil,
   Play,
   Plug,
   RefreshCw,
@@ -29,8 +30,9 @@ import { Progress } from "@/components/ui/progress";
 import { Checkbox } from "@/components/ui/checkbox";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { Input } from "@/components/ui/input";
 import { toast } from "sonner";
-import { useHermes, Board, OtaSession } from "@/contexts/HermesContext";
+import { useHermes, Board, FirmwareInfo, OtaSession } from "@/contexts/HermesContext";
 import logo from "@/assets/hermes-logo.svg";
 
 const SESSION_COLORS: Record<string, string> = {
@@ -60,6 +62,21 @@ const fmtTime = (ts: number) => {
 const ageMs = (ts: number) => {
   const ms = ts < 1e12 ? ts * 1000 : ts;
   return Date.now() - ms;
+};
+
+// Mirrors ota/main.py's _semver_tuple/_semver_lt — used here only to warn the
+// operator proactively (UI-F-34a). The server remains the actual enforcement
+// point (anti-rollback still hard-blocks strictly-older pushes).
+const semverTuple = (v: string): [number, number, number] => {
+  const parts = (v || "0.0.0").split(".");
+  const nums = parts.slice(0, 3).map((p) => parseInt(p, 10) || 0);
+  while (nums.length < 3) nums.push(0);
+  return [nums[0], nums[1], nums[2]];
+};
+const semverLte = (a: string, b: string) => {
+  const [a0, a1, a2] = semverTuple(a);
+  const [b0, b1, b2] = semverTuple(b);
+  return a0 !== b0 ? a0 < b0 : a1 !== b1 ? a1 < b1 : a2 <= b2;
 };
 
 /** Minimal CAN bus bridge status — reuses the backend's existing /ws/bus
@@ -107,7 +124,7 @@ export default function HermesOta() {
   const {
     connected, brokerState, boards, sessions, events, config, token,
     firmwareLibrary, activeFirmwareName, activeFirmware,
-    uploadFirmware, activateFirmware, deleteFirmware,
+    uploadFirmware, activateFirmware, overrideFirmwareVersion, deleteFirmware,
     bulkTransport, setBulkTransport, tcpPushState, startTcpPush, stopTcpPush,
     serialPorts, refreshSerialPorts, serialLinkState, connectSerial, disconnectSerial,
     startOta, abortOta, startBroker, stopBroker, refreshBoards,
@@ -170,6 +187,25 @@ export default function HermesOta() {
       toast.error("Start failed", { description: String(err) });
     }
   }, [activeFirmwareName, selected, startOta]);
+
+  const onOverrideVersion = useCallback(async (filename: string, fwVersion: string) => {
+    try {
+      await overrideFirmwareVersion(filename, fwVersion);
+      toast.success(`${filename} version set to v${fwVersion}`);
+    } catch (err) {
+      toast.error("Version override failed", { description: String(err) });
+    }
+  }, [overrideFirmwareVersion]);
+
+  // UI-F-34a — proactive, non-blocking warning: which selected+online boards
+  // are already on a version that's the same as or newer than the active
+  // image. The server still hard-blocks strictly-older pushes independently.
+  const rollbackWarnings = useMemo(() => {
+    if (!activeFirmware) return [];
+    return boards
+      .filter((b) => selected.has(b.board_id) && semverLte(activeFirmware.fw_version, b.fw_version))
+      .map((b) => `${b.board_id}: already running v${b.fw_version} — v${activeFirmware.fw_version} is not newer`);
+  }, [boards, selected, activeFirmware]);
 
   const onAbort = useCallback(async (s: OtaSession) => {
     try {
@@ -417,35 +453,14 @@ export default function HermesOta() {
           ) : (
             <div className="space-y-1">
               {firmwareLibrary.map((f) => (
-                <div
+                <FirmwareRow
                   key={f.filename}
-                  className={`flex items-center gap-3 px-3 py-2 rounded border text-[11px] font-mono ${
-                    f.filename === activeFirmwareName ? "border-primary bg-primary/10" : "border-border"
-                  }`}
-                >
-                  <span className="w-40 truncate text-foreground font-semibold">{f.filename}</span>
-                  <span>hw=0x{f.hw_type.toString(16).padStart(4, "0")}</span>
-                  <span>v{f.fw_version}</span>
-                  <span>{fmtBytes(f.image_size)}</span>
-                  <span>sha256={f.image_sha256.slice(0, 12)}…</span>
-                  {f.signed ? (
-                    <span className="text-emerald-400 flex items-center gap-1"><ShieldCheck className="h-3 w-3" /> signed</span>
-                  ) : (
-                    <span className="text-amber-400 flex items-center gap-1"><AlertTriangle className="h-3 w-3" /> dev</span>
-                  )}
-                  <span className="ml-auto flex items-center gap-1">
-                    {f.filename === activeFirmwareName ? (
-                      <Badge variant="outline" className="border-primary/40 text-primary">active</Badge>
-                    ) : (
-                      <Button size="sm" variant="ghost" className="h-6 text-[10px]" onClick={() => activateFirmware(f.filename)}>
-                        Activate
-                      </Button>
-                    )}
-                    <Button size="sm" variant="ghost" className="h-6 w-6 p-0 text-red-400" onClick={() => deleteFirmware(f.filename)}>
-                      <Trash2 className="h-3 w-3" />
-                    </Button>
-                  </span>
-                </div>
+                  f={f}
+                  isActive={f.filename === activeFirmwareName}
+                  onActivate={() => activateFirmware(f.filename)}
+                  onDelete={() => deleteFirmware(f.filename)}
+                  onOverrideVersion={(v) => onOverrideVersion(f.filename, v)}
+                />
               ))}
             </div>
           )}
@@ -477,7 +492,14 @@ export default function HermesOta() {
             </span>
           </CardTitle>
         </CardHeader>
-        <CardContent>
+        <CardContent className="space-y-2">
+          {rollbackWarnings.length > 0 && (
+            <div className="text-[11px] text-amber-300 border border-amber-500/30 bg-amber-500/5 rounded p-2 space-y-0.5">
+              <div className="flex items-center gap-1 font-semibold"><AlertTriangle className="h-3 w-3" /> Not an upgrade for:</div>
+              {rollbackWarnings.map((w) => <div key={w} className="font-mono pl-4">{w}</div>)}
+              <div className="text-muted-foreground pl-4">Server will still refuse strictly-older pushes; same-version pushes are allowed.</div>
+            </div>
+          )}
           {boards.length === 0 ? (
             <div className="text-xs text-muted-foreground p-3 border border-dashed rounded">
               No boards yet. Start the broker (above) and launch one or more board simulators
@@ -533,6 +555,76 @@ export default function HermesOta() {
           </ScrollArea>
         </CardContent>
       </Card>
+    </div>
+  );
+}
+
+function FirmwareRow({
+  f, isActive, onActivate, onDelete, onOverrideVersion,
+}: {
+  f: FirmwareInfo; isActive: boolean; onActivate: () => void; onDelete: () => void;
+  onOverrideVersion: (fwVersion: string) => void;
+}) {
+  const [editing, setEditing] = useState(false);
+  const [draft, setDraft] = useState(f.fw_version);
+
+  const save = () => {
+    setEditing(false);
+    if (draft !== f.fw_version) onOverrideVersion(draft);
+  };
+
+  return (
+    <div
+      className={`flex items-center gap-3 px-3 py-2 rounded border text-[11px] font-mono ${
+        isActive ? "border-primary bg-primary/10" : "border-border"
+      }`}
+    >
+      <span className="w-40 truncate text-foreground font-semibold">{f.filename}</span>
+      <span>hw=0x{f.hw_type.toString(16).padStart(4, "0")}</span>
+      {editing ? (
+        <span className="flex items-center gap-1">
+          <Input
+            value={draft}
+            onChange={(e) => setDraft(e.target.value)}
+            onKeyDown={(e) => { if (e.key === "Enter") save(); if (e.key === "Escape") setEditing(false); }}
+            className="h-6 w-20 text-[11px] font-mono px-1"
+            autoFocus
+          />
+          <Button size="sm" variant="ghost" className="h-6 text-[10px] px-1" onClick={save}>Save</Button>
+        </span>
+      ) : (
+        <span className="flex items-center gap-1">
+          v{f.fw_version}
+          {!f.signed && (
+            <button
+              onClick={() => { setDraft(f.fw_version); setEditing(true); }}
+              className="text-muted-foreground hover:text-foreground"
+              title="Override version (dev images only — a signed image's version can't be safely changed without re-signing)"
+            >
+              <Pencil className="h-3 w-3" />
+            </button>
+          )}
+        </span>
+      )}
+      <span>{fmtBytes(f.image_size)}</span>
+      <span>sha256={f.image_sha256.slice(0, 12)}…</span>
+      {f.signed ? (
+        <span className="text-emerald-400 flex items-center gap-1"><ShieldCheck className="h-3 w-3" /> signed</span>
+      ) : (
+        <span className="text-amber-400 flex items-center gap-1"><AlertTriangle className="h-3 w-3" /> dev</span>
+      )}
+      <span className="ml-auto flex items-center gap-1">
+        {isActive ? (
+          <Badge variant="outline" className="border-primary/40 text-primary">active</Badge>
+        ) : (
+          <Button size="sm" variant="ghost" className="h-6 text-[10px]" onClick={onActivate}>
+            Activate
+          </Button>
+        )}
+        <Button size="sm" variant="ghost" className="h-6 w-6 p-0 text-red-400" onClick={onDelete}>
+          <Trash2 className="h-3 w-3" />
+        </Button>
+      </span>
     </div>
   );
 }

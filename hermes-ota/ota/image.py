@@ -27,7 +27,7 @@ import json
 import struct
 import time
 import zlib
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Optional
 
@@ -171,6 +171,23 @@ def build_image(
         image += sig
 
     return image
+
+
+def override_version(image: bytes, new_version: str) -> bytes:
+    """Rewrite the fw_version field in an already-built image's header, keeping
+    the payload byte-for-byte identical (CRC32/SHA-256 are payload-only, so they
+    stay valid). Refuses signed images: the detached signature covers
+    header[0..63] || payload, so patching the header would silently invalidate
+    a signature check that (if ever enforced) is meant to guarantee the header
+    came from the release key — there's no safe way to "override" a signed
+    image's declared version without re-signing it.
+    """
+    header = unpack_header(image)
+    if header.signed:
+        raise ValueError("cannot override the version of a signed image — re-sign with the new version instead")
+    new_header = replace(header, fw_version=parse_fw_version(new_version))
+    header_bytes = pack_header(new_header)
+    return header_bytes + image[HEADER_SIZE:]
 
 
 def split_image(image: bytes) -> tuple[FirmwareHeader, bytes, Optional[bytes]]:

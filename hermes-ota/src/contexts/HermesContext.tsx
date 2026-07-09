@@ -114,6 +114,7 @@ interface HermesContextValue {
   activeFirmware: FirmwareInfo | null;
   uploadFirmware: (file: File) => Promise<FirmwareInfo>;
   activateFirmware: (filename: string) => Promise<void>;
+  overrideFirmwareVersion: (filename: string, fwVersion: string) => Promise<void>;
   deleteFirmware: (filename: string) => Promise<void>;
 
   // Bulk transport — HTTP file server vs raw TCP push
@@ -269,6 +270,14 @@ export function HermesProvider({ children }: { children: ReactNode }) {
   const activateFirmware = useCallback(async (filename: string) => {
     await api(`/firmware/${encodeURIComponent(filename)}/activate`, { method: "POST" });
     setActiveFirmwareName(filename);
+  }, [api]);
+
+  const overrideFirmwareVersion = useCallback(async (filename: string, fwVersion: string) => {
+    const res = await api(`/firmware/${encodeURIComponent(filename)}/override-version`, {
+      method: "POST",
+      body: JSON.stringify({ fw_version: fwVersion }),
+    });
+    setFirmwareLibrary((prev) => prev.map((f) => (f.filename === filename ? { ...f, fw_version: res.fw_version } : f)));
   }, [api]);
 
   const deleteFirmware = useCallback(async (filename: string) => {
@@ -465,6 +474,7 @@ export function HermesProvider({ children }: { children: ReactNode }) {
       activeFirmware,
       uploadFirmware,
       activateFirmware,
+      overrideFirmwareVersion,
       deleteFirmware,
       bulkTransport,
       setBulkTransport,
@@ -484,7 +494,7 @@ export function HermesProvider({ children }: { children: ReactNode }) {
     }),
     [
       config, setConfig, token, user, login, signup, logout, connected, brokerState, boards, sessions, events,
-      firmwareLibrary, activeFirmwareName, activeFirmware, uploadFirmware, activateFirmware, deleteFirmware,
+      firmwareLibrary, activeFirmwareName, activeFirmware, uploadFirmware, activateFirmware, overrideFirmwareVersion, deleteFirmware,
       bulkTransport, setBulkTransport, tcpPushState, startTcpPush, stopTcpPush,
       serialPorts, refreshSerialPorts, serialLinkState, connectSerial, disconnectSerial,
       refreshBoards, startOta, abortOta, startBroker, stopBroker,
