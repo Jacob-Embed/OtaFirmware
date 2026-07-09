@@ -1,0 +1,20 @@
+<svg width="64" height="64" viewBox="0 0 64 64" xmlns="http://www.w3.org/2000/svg">
+  <path d="M32 4 L58 30 L32 56 L6 30 Z M32 12 L14 30 L32 48 L36 44 L22 30 L32 20 Z"
+        fill="#1d4d8f" fill-rule="evenodd"/>
+  <rect x="26" y="22" width="20" height="20" rx="3" fill="#4a90d9"/>
+  <rect x="30" y="26" width="12" height="12" rx="1.5" fill="#1d4d8f"/>
+  <g stroke="#4a90d9" stroke-width="2">
+    <line x1="30" y1="22" x2="30" y2="17"/>
+    <line x1="36" y1="22" x2="36" y2="17"/>
+    <line x1="42" y1="22" x2="42" y2="17"/>
+    <line x1="30" y1="47" x2="30" y2="42"/>
+    <line x1="36" y1="47" x2="36" y2="42"/>
+    <line x1="42" y1="47" x2="42" y2="42"/>
+    <line x1="26" y1="26" x2="21" y2="26"/>
+    <line x1="26" y1="32" x2="21" y2="32"/>
+    <line x1="26" y1="38" x2="21" y2="38"/>
+    <line x1="46" y1="26" x2="51" y2="26"/>
+    <line x1="46" y1="32" x2="51" y2="32"/>
+    <line x1="46" y1="38" x2="51" y2="38"/>
+  </g>
+</svg>

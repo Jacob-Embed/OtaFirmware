@@ -23,12 +23,13 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Set
 
 import paho.mqtt.client as mqtt
-from fastapi import FastAPI, File, HTTPException, Request, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi import Depends, FastAPI, File, HTTPException, Query, Request, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel
 
 from . import db
+from .auth import create_access_token, get_current_user, get_current_user_ws, hash_password, verify_password
 from .broker import BrokerManager
 from .config import get_settings
 from .image import (
@@ -38,6 +39,8 @@ from .image import (
 )
 from .proto import hermes_pb2 as pb
 from google.protobuf.message import DecodeError
+from .tcp_push import TcpPushServer
+from .serial_link import SerialLink, MSG_ANNOUNCE, MSG_OTA_STATUS, MSG_OTA_CMD, list_ports as list_serial_ports
 
 # ── Configuration ────────────────────────────────────────────────────────
 
@@ -45,6 +48,7 @@ _SETTINGS = get_settings()
 BACKEND_PORT = _SETTINGS.api_port
 MQTT_HOST = _SETTINGS.broker_client_host
 MQTT_PORT = _SETTINGS.broker_client_port
+TCP_PUSH_PORT = _SETTINGS.tcp_push_port
 ROOT = Path(__file__).resolve().parent
 FW_DIR = Path(_SETTINGS.firmware_dir)
 FW_DIR.mkdir(parents=True, exist_ok=True)
@@ -116,8 +120,29 @@ class FirmwareInfo(BaseModel):
     url: str
 
 
+class SignupReq(BaseModel):
+    username: str
+    password: str
+
+
+class LoginReq(BaseModel):
+    username: str
+    password: str
+
+
 class StartOtaReq(BaseModel):
     board_ids: List[str]
+    firmware_filename: Optional[str] = None    # falls back to state.active_firmware
+
+
+class SetBulkTransportReq(BaseModel):
+    mode: str      # "http" | "tcp"
+
+
+class SerialConnectReq(BaseModel):
+    port: str
+    baud: int = 115200
+    board_id: Optional[str] = None    # one board per serial link; defaults to "serial-<port>"
 
 
 class AppState:
@@ -126,13 +151,49 @@ class AppState:
         self.mqtt_client: Optional[mqtt.Client] = None
         self.mqtt_ready = asyncio.Event()
         self.boards: Dict[str, Board] = {}
-        self.firmware: Optional[FirmwareInfo] = None
-        self.firmware_path: Optional[Path] = None
+
+        # Firmware library — multiple images can be loaded at once.
+        self.firmware_library: Dict[str, FirmwareInfo] = {}   # keyed by filename
+        self.firmware_paths: Dict[str, Path] = {}
+        self.active_firmware: Optional[str] = None            # filename
+
+        # Bulk transport — how firmware bytes are fetched (control plane stays MQTT-only).
+        self.bulk_transport: str = "http"      # "http" | "tcp"
+        self.tcp_push = TcpPushServer(_SETTINGS.api_host, TCP_PUSH_PORT, self.resolve_firmware_path)
+
+        # Board link — how a board's OTA traffic reaches this host.
+        self.board_links: Dict[str, str] = {}   # board_id -> "mqtt" | "serial"
+        self.serial_link = SerialLink(on_frame=lambda t, p: self.on_serial_frame(t, p))
+        self.serial_link_board_id: Optional[str] = None
+
         self.sessions: Dict[str, OtaSession] = {}
         self.session_by_board: Dict[str, str] = {}     # latest session per board
         self.ws_clients: Set[WebSocket] = set()       # event-stream UI clients
         self.bus_ws_clients: Set[WebSocket] = set()   # CAN-frame bus bridge clients
         self.loop: Optional[asyncio.AbstractEventLoop] = None
+
+    def resolve_firmware_path(self, filename: str) -> Optional[Path]:
+        """Used by the TCP push server to resolve a requested filename to a path."""
+        return self.firmware_paths.get(filename)
+
+    def on_serial_frame(self, msg_type: int, payload: bytes) -> None:
+        """Called from the serial reader thread — must stay thread-safe (mirrors
+        how paho-mqtt's callback thread already touches this same state)."""
+        board_id = self.serial_link_board_id
+        if board_id is None:
+            return
+        try:
+            if msg_type == MSG_ANNOUNCE:
+                ann = pb.Announce()
+                ann.ParseFromString(payload)
+                self.board_links[board_id] = "serial"
+                _handle_announce(board_id, ann)
+            elif msg_type == MSG_OTA_STATUS:
+                st = pb.OtaStatus()
+                st.ParseFromString(payload)
+                _handle_ota_status(board_id, st)
+        except DecodeError:
+            log.warning("serial_link: protobuf decode failed for board %s", board_id)
 
     def online_check_tick(self) -> None:
         now = time.time()
@@ -383,6 +444,13 @@ def _handle_ota_status(board_id: str, st: "pb.OtaStatus") -> None:
 
 
 def _publish_cmd(board_id: str, cmd: "pb.OtaCmd") -> None:
+    """Route an outbound OtaCmd to whichever link this board is on. Every
+    board defaults to MQTT; boards bridged over ota/serial_link.py get their
+    commands written to the serial port instead."""
+    if state.board_links.get(board_id) == "serial" and state.serial_link.state == "connected":
+        state.serial_link.send(MSG_OTA_CMD, cmd.SerializeToString())
+        log.info("→ serial(%s) %s", state.serial_link.port, cmd.WhichOneof("op"))
+        return
     if state.mqtt_client is None:
         return
     topic = f"hermes/{board_id}/ota/cmd"
@@ -509,6 +577,12 @@ async def lifespan(app: FastAPI):
             await state.broker.stop()
         except Exception:
             log.exception("Broker shutdown failed")
+        try:
+            await state.tcp_push.stop()
+        except Exception:
+            log.exception("TCP push server shutdown failed")
+        if state.serial_link.state == "connected":
+            state.serial_link.disconnect()
         db.audit("BACKEND_STOP", "")
         db.close()
 
@@ -532,12 +606,52 @@ async def health():
         "broker": state.broker.state,
         "boards": len(state.boards),
         "sessions": len(state.sessions),
-        "firmware_loaded": state.firmware is not None,
+        "firmware_loaded": state.active_firmware is not None,
     }
 
 
+# ── Auth ──────────────────────────────────────────────────────────────────
+
+MIN_PASSWORD_LEN = 8
+
+
+@app.post("/auth/signup")
+async def auth_signup(req: SignupReq):
+    username = req.username.strip()
+    if len(username) < 3:
+        raise HTTPException(400, "username must be at least 3 characters")
+    if len(req.password) < MIN_PASSWORD_LEN:
+        raise HTTPException(400, f"password must be at least {MIN_PASSWORD_LEN} characters")
+    if db.get_user_by_username(username) is not None:
+        raise HTTPException(409, "username already taken")
+    row = db.create_user(username, hash_password(req.password))
+    token = create_access_token(row["id"], row["username"])
+    return {"token": token, "user": {"id": row["id"], "username": row["username"]}}
+
+
+@app.post("/auth/login")
+async def auth_login(req: LoginReq):
+    row = db.get_user_by_username(req.username.strip())
+    if row is None or not verify_password(req.password, row["password_hash"]):
+        raise HTTPException(401, "invalid username or password")
+    token = create_access_token(row["id"], row["username"])
+    return {"token": token, "user": {"id": row["id"], "username": row["username"]}}
+
+
+@app.post("/auth/logout")
+async def auth_logout():
+    # Stateless JWT — nothing to invalidate server-side. The client drops its
+    # token; this endpoint exists so the frontend has something to call.
+    return {"ok": True}
+
+
+@app.get("/auth/me")
+async def auth_me(user: dict = Depends(get_current_user)):
+    return user
+
+
 @app.get("/boards")
-async def list_boards():
+async def list_boards(user: dict = Depends(get_current_user)):
     return [b.as_legacy() for b in state.boards.values()]
 
 
@@ -551,7 +665,7 @@ def _config_dict(board_id: str) -> dict:
 
 
 @app.get("/config")
-async def get_all_configs():
+async def get_all_configs(user: dict = Depends(get_current_user)):
     out: dict = {}
     # Include every discovered board so the UI sees a row even before any
     # config edits.
@@ -566,7 +680,7 @@ async def get_all_configs():
 
 
 @app.post("/config")
-async def update_config(payload: dict):
+async def update_config(payload: dict, user: dict = Depends(get_current_user)):
     bid = payload.get("board_id")
     if not bid:
         raise HTTPException(400, "board_id required")
@@ -582,12 +696,12 @@ async def update_config(payload: dict):
 
 
 @app.get("/timers/{board_id}")
-async def get_timers(board_id: str):
+async def get_timers(board_id: str, user: dict = Depends(get_current_user)):
     return db.list_timer_presets(board_id)
 
 
 @app.post("/timers")
-async def create_timer(payload: dict):
+async def create_timer(payload: dict, user: dict = Depends(get_current_user)):
     bid = payload.get("board_id")
     if not bid:
         raise HTTPException(400, "board_id required")
@@ -601,24 +715,24 @@ async def create_timer(payload: dict):
 
 
 @app.delete("/timers/{timer_id}")
-async def delete_timer(timer_id: int):
+async def delete_timer(timer_id: int, user: dict = Depends(get_current_user)):
     db.delete_timer_preset(timer_id)
     return {"status": "deleted"}
 
 
 @app.patch("/timers/{timer_id}/toggle")
-async def toggle_timer(timer_id: int):
+async def toggle_timer(timer_id: int, user: dict = Depends(get_current_user)):
     db.toggle_timer_preset(timer_id)
     return {"status": "toggled"}
 
 
 @app.get("/rules/{board_id}")
-async def get_rules(board_id: str):
+async def get_rules(board_id: str, user: dict = Depends(get_current_user)):
     return db.list_input_rules(board_id)
 
 
 @app.post("/rules")
-async def create_rule(payload: dict):
+async def create_rule(payload: dict, user: dict = Depends(get_current_user)):
     bid = payload.get("board_id")
     if not bid:
         raise HTTPException(400, "board_id required")
@@ -635,13 +749,13 @@ async def create_rule(payload: dict):
 
 
 @app.delete("/rules/{rule_id}")
-async def delete_rule(rule_id: int):
+async def delete_rule(rule_id: int, user: dict = Depends(get_current_user)):
     db.delete_input_rule(rule_id)
     return {"status": "deleted"}
 
 
 @app.patch("/rules/{rule_id}/toggle")
-async def toggle_rule(rule_id: int):
+async def toggle_rule(rule_id: int, user: dict = Depends(get_current_user)):
     db.toggle_input_rule(rule_id)
     return {"status": "toggled"}
 
@@ -650,17 +764,17 @@ async def toggle_rule(rule_id: int):
 
 @app.get("/audit")
 async def get_audit(limit: int = 200, event_type: Optional[str] = None,
-                    board_id: Optional[str] = None):
+                    board_id: Optional[str] = None, user: dict = Depends(get_current_user)):
     return db.audit_tail(limit=limit, event_type=event_type, board_id=board_id)
 
 
 @app.get("/broker/state")
-async def broker_state():
+async def broker_state(user: dict = Depends(get_current_user)):
     return {"state": state.broker.state, "error": state.broker.error}
 
 
 @app.post("/broker/start")
-async def broker_start():
+async def broker_start(user: dict = Depends(get_current_user)):
     try:
         await state.broker.start()
     except Exception as e:
@@ -676,16 +790,30 @@ async def broker_start():
 
 
 @app.post("/broker/stop")
-async def broker_stop():
+async def broker_stop(user: dict = Depends(get_current_user)):
     await state.broker.stop()
     state.push({"type": "broker_state", "state": state.broker.state})
     return {"ok": True, "state": state.broker.state}
 
 
-# ── Firmware ────────────────────────────────────────────────────────────
+# ── Firmware library — multiple images can be loaded at once ────────────
+
+def _push_firmware_library() -> None:
+    state.push({
+        "type": "firmware_library",
+        "items": [f.model_dump() for f in state.firmware_library.values()],
+        "active": state.active_firmware,
+    })
+
+
+def _build_firmware_url(fname: str) -> str:
+    if state.bulk_transport == "tcp":
+        return f"tcp://{MQTT_HOST}:{TCP_PUSH_PORT}/{fname}"
+    return f"http://{MQTT_HOST}:{BACKEND_PORT}/firmware/{fname}"
+
 
 @app.post("/firmware", response_model=FirmwareInfo)
-async def upload_firmware(file: UploadFile = File(...)):
+async def upload_firmware(file: UploadFile = File(...), user: dict = Depends(get_current_user)):
     raw = await file.read()
     if len(raw) < HEADER_SIZE:
         raise HTTPException(400, f"file too short ({len(raw)} bytes)")
@@ -719,23 +847,68 @@ async def upload_firmware(file: UploadFile = File(...)):
         image_crc32=f"{header.image_crc32:08X}",
         build_timestamp=header.build_timestamp,
         signed=header.signed,
-        url=f"http://{MQTT_HOST}:{BACKEND_PORT}/firmware/{fname}",
+        url=_build_firmware_url(fname),
     )
-    state.firmware = info
-    state.firmware_path = out_path
+    state.firmware_library[fname] = info
+    state.firmware_paths[fname] = out_path
+    state.active_firmware = fname
     state.push({"type": "firmware", "firmware": info.model_dump()})
+    _push_firmware_library()
     state.push_event("FW_LOADED", f"{fname} v{info.fw_version} ({info.image_size} B, signed={info.signed})")
     db.audit("FIRMWARE_UPLOAD", f"file={fname} v{info.fw_version} signed={info.signed} sha256={info.image_sha256[:16]}…")
     return info
 
 
+@app.get("/firmware/list")
+async def firmware_list(user: dict = Depends(get_current_user)):
+    return {
+        "items": [f.model_dump() for f in state.firmware_library.values()],
+        "active": state.active_firmware,
+    }
+
+
+@app.post("/firmware/{filename}/activate")
+async def firmware_activate(filename: str, user: dict = Depends(get_current_user)):
+    if filename not in state.firmware_library:
+        raise HTTPException(404, "not found in library")
+    state.active_firmware = filename
+    info = state.firmware_library[filename]
+    state.push({"type": "firmware", "firmware": info.model_dump()})
+    _push_firmware_library()
+    db.audit("FIRMWARE_ACTIVATE", f"file={filename}")
+    return {"ok": True, "active": filename}
+
+
+@app.delete("/firmware/{filename}")
+async def firmware_delete(filename: str, user: dict = Depends(get_current_user)):
+    if filename not in state.firmware_library:
+        raise HTTPException(404, "not found in library")
+    state.firmware_library.pop(filename, None)
+    path = state.firmware_paths.pop(filename, None)
+    if path is not None and path.exists():
+        try:
+            path.unlink()
+        except Exception:
+            log.exception("failed to delete firmware file %s", path)
+    if state.active_firmware == filename:
+        state.active_firmware = next(iter(state.firmware_library), None)
+    _push_firmware_library()
+    db.audit("FIRMWARE_DELETE", f"file={filename}")
+    return {"ok": True, "active": state.active_firmware}
+
+
 @app.get("/firmware/current")
-async def firmware_current():
-    if state.firmware is None:
+async def firmware_current(user: dict = Depends(get_current_user)):
+    if state.active_firmware is None:
         return JSONResponse({"ok": False, "detail": "no firmware loaded"}, status_code=404)
-    return state.firmware
+    return state.firmware_library[state.active_firmware]
 
 
+# NOTE: deliberately NOT behind get_current_user — this is the board-facing
+# HTTP bulk-transfer download (a board fetches its .bin directly from `fw.url`,
+# built in _build_firmware_url). Boards have no JWT; they're a different kind
+# of client than the operator browser session, same as MQTT boards authenticate
+# via broker credentials instead of this API's tokens.
 @app.get("/firmware/{filename}")
 async def get_firmware(filename: str, request: Request):
     path = FW_DIR / filename
@@ -744,16 +917,99 @@ async def get_firmware(filename: str, request: Request):
     return FileResponse(path, media_type="application/octet-stream", filename=filename)
 
 
+# ── Bulk transport (HTTP vs raw TCP) ─────────────────────────────────────
+
+@app.get("/transport/tcp/state")
+async def tcp_push_state(user: dict = Depends(get_current_user)):
+    return {"state": state.tcp_push.state, "error": state.tcp_push.error, "port": state.tcp_push.port}
+
+
+@app.post("/transport/tcp/start")
+async def tcp_push_start(user: dict = Depends(get_current_user)):
+    try:
+        await state.tcp_push.start()
+    except Exception as e:
+        return JSONResponse({"ok": False, "error": str(e)}, status_code=500)
+    state.push({"type": "tcp_push_state", "state": state.tcp_push.state})
+    return {"ok": True, "state": state.tcp_push.state, "port": state.tcp_push.port}
+
+
+@app.post("/transport/tcp/stop")
+async def tcp_push_stop(user: dict = Depends(get_current_user)):
+    await state.tcp_push.stop()
+    state.push({"type": "tcp_push_state", "state": state.tcp_push.state})
+    return {"ok": True, "state": state.tcp_push.state}
+
+
+@app.post("/transport/bulk")
+async def set_bulk_transport(req: SetBulkTransportReq, user: dict = Depends(get_current_user)):
+    if req.mode not in ("http", "tcp"):
+        raise HTTPException(400, "mode must be 'http' or 'tcp'")
+    state.bulk_transport = req.mode
+    # Re-derive URLs for the whole library so a subsequent OTA start uses the new transport.
+    for fname, info in state.firmware_library.items():
+        info.url = _build_firmware_url(fname)
+    state.push({"type": "bulk_transport", "mode": state.bulk_transport})
+    _push_firmware_library()
+    db.audit("BULK_TRANSPORT_SET", f"mode={req.mode}")
+    return {"ok": True, "mode": state.bulk_transport}
+
+
+# ── Board link — USB / UART serial gateway (CAN uses /ws/bus below) ─────
+
+@app.get("/link/serial/ports")
+async def serial_ports(user: dict = Depends(get_current_user)):
+    return {"ports": list_serial_ports()}
+
+
+@app.get("/link/serial/state")
+async def serial_state(user: dict = Depends(get_current_user)):
+    return {
+        "state": state.serial_link.state,
+        "error": state.serial_link.error,
+        "port": state.serial_link.port,
+        "baud": state.serial_link.baud,
+        "board_id": state.serial_link_board_id,
+    }
+
+
+@app.post("/link/serial/connect")
+async def serial_connect(req: SerialConnectReq, user: dict = Depends(get_current_user)):
+    board_id = req.board_id or f"serial-{req.port}"
+    try:
+        state.serial_link.connect(req.port, req.baud)
+    except Exception as e:
+        return JSONResponse({"ok": False, "error": str(e)}, status_code=500)
+    state.serial_link_board_id = board_id
+    state.board_links[board_id] = "serial"
+    state.push({"type": "serial_link_state", "state": state.serial_link.state, "board_id": board_id})
+    state.push_event("SERIAL_LINK_UP", f"{req.port} @ {req.baud} baud -> {board_id}", board_id)
+    return {"ok": True, "state": state.serial_link.state, "board_id": board_id}
+
+
+@app.post("/link/serial/disconnect")
+async def serial_disconnect(user: dict = Depends(get_current_user)):
+    board_id = state.serial_link_board_id
+    state.serial_link.disconnect()
+    if board_id is not None:
+        state.board_links.pop(board_id, None)
+        state.push_event("SERIAL_LINK_DOWN", "operator disconnect", board_id)
+    state.serial_link_board_id = None
+    state.push({"type": "serial_link_state", "state": state.serial_link.state, "board_id": None})
+    return {"ok": True, "state": state.serial_link.state}
+
+
 # ── OTA control ─────────────────────────────────────────────────────────
 
 @app.post("/ota/start")
-async def ota_start(req: StartOtaReq):
-    if state.firmware is None:
-        raise HTTPException(400, "load a firmware image first")
+async def ota_start(req: StartOtaReq, user: dict = Depends(get_current_user)):
+    target_filename = req.firmware_filename or state.active_firmware
+    if target_filename is None or target_filename not in state.firmware_library:
+        raise HTTPException(400, "load (or select) a firmware image first")
     if not req.board_ids:
         raise HTTPException(400, "no boards selected")
 
-    fw = state.firmware  # local alias
+    fw = state.firmware_library[target_filename]  # local alias
 
     # ── SRS R3 — server-side anti-rollback gate ────────────────────────
     # Server-side check stops a rollback BEFORE we waste bandwidth shipping
@@ -803,12 +1059,12 @@ async def ota_start(req: StartOtaReq):
         # process INIT (they handle messages in order, same session_id).
         _send_cmd_start(board_id, sid, fw.url)
 
-    state.push_event("OTA_STARTED", f"{len(sessions)} session(s) for {state.firmware.filename}")
+    state.push_event("OTA_STARTED", f"{len(sessions)} session(s) for {fw.filename}")
     return {"sessions": [s.model_dump() for s in sessions]}
 
 
 @app.post("/ota/{session_id}/abort")
-async def ota_abort(session_id: str):
+async def ota_abort(session_id: str, user: dict = Depends(get_current_user)):
     s = state.sessions.get(session_id)
     if s is None:
         raise HTTPException(404, "session not found")
@@ -824,7 +1080,7 @@ async def ota_abort(session_id: str):
 
 
 @app.get("/ota/sessions")
-async def list_sessions(board_id: Optional[str] = None, limit: int = 200):
+async def list_sessions(board_id: Optional[str] = None, limit: int = 200, user: dict = Depends(get_current_user)):
     """Returns the persisted OTA session history from SQLite, newest first.
     Live in-flight sessions are merged in so the UI sees consistent state."""
     rows = db.list_ota_sessions(board_id=board_id, limit=limit)
@@ -879,8 +1135,10 @@ def _frame_to_mqtt(frame_str: str) -> None:
 
 
 @app.websocket("/ws/bus")
-async def ws_bus(ws: WebSocket):
+async def ws_bus(ws: WebSocket, token: Optional[str] = Query(None)):
     await ws.accept()
+    if await get_current_user_ws(ws, token) is None:
+        return
     state.bus_ws_clients.add(ws)
     try:
         # Send a status banner so the frontend shows "Streaming..."
@@ -909,15 +1167,29 @@ async def ws_bus(ws: WebSocket):
 # ── WebSocket ────────────────────────────────────────────────────────────
 
 @app.websocket("/ws/events")
-async def ws_events(ws: WebSocket):
+async def ws_events(ws: WebSocket, token: Optional[str] = Query(None)):
     await ws.accept()
+    if await get_current_user_ws(ws, token) is None:
+        return
     state.ws_clients.add(ws)
     # bootstrap snapshot
     try:
         await ws.send_json({"type": "broker_state", "state": state.broker.state})
         await ws.send_json({"type": "boards", "boards": [b.model_dump() for b in state.boards.values()]})
-        if state.firmware:
-            await ws.send_json({"type": "firmware", "firmware": state.firmware.model_dump()})
+        await ws.send_json({
+            "type": "firmware_library",
+            "items": [f.model_dump() for f in state.firmware_library.values()],
+            "active": state.active_firmware,
+        })
+        if state.active_firmware:
+            await ws.send_json({"type": "firmware", "firmware": state.firmware_library[state.active_firmware].model_dump()})
+        await ws.send_json({"type": "bulk_transport", "mode": state.bulk_transport})
+        await ws.send_json({"type": "tcp_push_state", "state": state.tcp_push.state})
+        await ws.send_json({
+            "type": "serial_link_state",
+            "state": state.serial_link.state,
+            "board_id": state.serial_link_board_id,
+        })
         for s in state.sessions.values():
             await ws.send_json({"type": "session", "session": s.model_dump()})
         while True:

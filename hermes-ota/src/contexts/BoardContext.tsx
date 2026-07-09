@@ -1,5 +1,6 @@
 import { createContext, useContext, useState, useEffect, useRef, useCallback, ReactNode } from "react";
 import { useTcpStream } from "@/hooks/useTcpStream";
+import { useHermes } from "@/contexts/HermesContext";
 
 // ── Types ────────────────────────────────────────────────────────────────
 
@@ -134,6 +135,15 @@ function sendFrame(outputs: boolean[], send: (msg: string) => void) {
 
 export function BoardProvider({ children }: { children: ReactNode }) {
   const { feed, status, activeEndpoint, sendMessage } = useTcpStream();
+  const { token } = useHermes();
+  // Backend routes now require auth — read via ref so the fetch helpers below
+  // (all defined with stable deps) always see the latest token without
+  // needing to be redeclared on every login/logout.
+  const tokenRef = useRef(token);
+  tokenRef.current = token;
+  const authHeaders = useCallback((): Record<string, string> => (
+    tokenRef.current ? { Authorization: `Bearer ${tokenRef.current}` } : {}
+  ), []);
 
   const [boards, setBoards] = useState<BoardData[]>([]);
   const [selectedBoardId, setSelectedBoardId] = useState<string | null>(null);
@@ -171,7 +181,7 @@ export function BoardProvider({ children }: { children: ReactNode }) {
     try {
       await fetch("http://localhost:8100/config", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", ...authHeaders() },
         body: JSON.stringify({
           board_id: boardId,
           board_name: cfg.boardName,
@@ -180,25 +190,25 @@ export function BoardProvider({ children }: { children: ReactNode }) {
         }),
       });
     } catch { /* backend may not be running */ }
-  }, []);
+  }, [authHeaders]);
 
   const syncTimerToBackend = useCallback(async (boardId: string, preset: Omit<TimerPreset, "id"> & { id?: number }) => {
     try {
       const res = await fetch("http://localhost:8100/timers", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", ...authHeaders() },
         body: JSON.stringify({ board_id: boardId, name: preset.name, outputs: preset.outputs, enabled: preset.enabled }),
       });
       const data = await res.json();
       return data.timer?.id;
     } catch { return undefined; }
-  }, []);
+  }, [authHeaders]);
 
   const syncRuleToBackend = useCallback(async (boardId: string, rule: Omit<InputRule, "id"> & { id?: number }) => {
     try {
       await fetch("http://localhost:8100/rules", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", ...authHeaders() },
         body: JSON.stringify({
           board_id: boardId, name: rule.name, input_index: rule.inputIndex,
           trigger: rule.trigger, actions: rule.actions, enabled: rule.enabled,
@@ -206,25 +216,27 @@ export function BoardProvider({ children }: { children: ReactNode }) {
         }),
       });
     } catch { /* backend may not be running */ }
-  }, []);
+  }, [authHeaders]);
 
   const deleteTimerFromBackend = useCallback(async (timerId: number) => {
-    try { await fetch(`http://localhost:8100/timers/${timerId}`, { method: "DELETE" }); } catch {}
-  }, []);
+    try { await fetch(`http://localhost:8100/timers/${timerId}`, { method: "DELETE", headers: authHeaders() }); } catch {}
+  }, [authHeaders]);
 
   const deleteRuleFromBackend = useCallback(async (ruleId: number) => {
-    try { await fetch(`http://localhost:8100/rules/${ruleId}`, { method: "DELETE" }); } catch {}
-  }, []);
+    try { await fetch(`http://localhost:8100/rules/${ruleId}`, { method: "DELETE", headers: authHeaders() }); } catch {}
+  }, [authHeaders]);
 
   const toggleRuleOnBackend = useCallback(async (ruleId: number) => {
-    try { await fetch(`http://localhost:8100/rules/${ruleId}/toggle`, { method: "PATCH" }); } catch {}
-  }, []);
+    try { await fetch(`http://localhost:8100/rules/${ruleId}/toggle`, { method: "PATCH", headers: authHeaders() }); } catch {}
+  }, [authHeaders]);
 
-  // Load configs from backend on mount
+  // Load configs from backend — re-runs on login since /config requires auth
+  // and this provider mounts before the user necessarily has a token yet.
   useEffect(() => {
+    if (!token) return;
     const loadFromBackend = async () => {
       try {
-        const res = await fetch("http://localhost:8100/config");
+        const res = await fetch("http://localhost:8100/config", { headers: authHeaders() });
         const data = await res.json();
         if (data && typeof data === "object" && Object.keys(data).length > 0) {
           setConfigs(prev => {
@@ -254,7 +266,7 @@ export function BoardProvider({ children }: { children: ReactNode }) {
       } catch { /* backend not running, use localStorage */ }
     };
     loadFromBackend();
-  }, []);
+  }, [token, authHeaders]);
 
   // Log helper
   const addLog = useCallback((boardId: string, type: BoardLogEntry["type"], index: number, value: boolean, customLabel?: string) => {
@@ -269,7 +281,7 @@ export function BoardProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     const fetchBoards = async () => {
       try {
-        const res = await fetch("http://localhost:8100/boards");
+        const res = await fetch("http://localhost:8100/boards", { headers: authHeaders() });
         const data = await res.json();
         if (Array.isArray(data) && data.length > 0) {
           // Prune any cached phantom entries — boards whose ID looks like an

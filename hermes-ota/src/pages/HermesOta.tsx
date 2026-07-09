@@ -1,14 +1,22 @@
-import { useCallback, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
+  Activity,
   CheckCircle2,
   Cpu,
   FileUp,
   Loader2,
+  Network,
   Play,
+  Plug,
+  RefreshCw,
   ServerCog,
   ShieldCheck,
   Square,
+  Trash2,
+  Usb,
+  Waves,
+  Bluetooth,
   UploadCloud,
   Wifi,
   WifiOff,
@@ -20,8 +28,10 @@ import { Badge } from "@/components/ui/badge";
 import { Progress } from "@/components/ui/progress";
 import { Checkbox } from "@/components/ui/checkbox";
 import { ScrollArea } from "@/components/ui/scroll-area";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { toast } from "sonner";
 import { useHermes, Board, OtaSession } from "@/contexts/HermesContext";
+import logo from "@/assets/hermes-logo.svg";
 
 const SESSION_COLORS: Record<string, string> = {
   INIT:        "border-sky-500/40 text-sky-300",
@@ -52,15 +62,65 @@ const ageMs = (ts: number) => {
   return Date.now() - ms;
 };
 
+/** Minimal CAN bus bridge status — reuses the backend's existing /ws/bus
+ * endpoint (the same one BoardControl/SequenceControl used to talk through)
+ * without needing the old TcpContext machinery. Requires a token since
+ * /ws/bus is behind auth, same as /ws/events. */
+function useCanBridge(apiBase: string, token: string | null) {
+  const [status, setStatus] = useState<"disconnected" | "connecting" | "connected" | "error">("disconnected");
+  const [frames, setFrames] = useState(0);
+  const wsRef = useRef<WebSocket | null>(null);
+
+  const connect = useCallback(() => {
+    if (wsRef.current || !token) return;
+    setStatus("connecting");
+    const wsUrl = `${apiBase.replace(/^http/, "ws")}/ws/bus?token=${encodeURIComponent(token)}`;
+    const ws = new WebSocket(wsUrl);
+    ws.onopen = () => ws.send(JSON.stringify({ interface: "mqtt" }));
+    ws.onmessage = (ev) => {
+      try {
+        const data = JSON.parse(ev.data);
+        if (data.status) setStatus("connected");
+        if (data.message) setFrames((c) => c + 1);
+      } catch { /* ignore malformed frame */ }
+    };
+    ws.onerror = () => setStatus("error");
+    ws.onclose = () => { setStatus("disconnected"); wsRef.current = null; };
+    wsRef.current = ws;
+  }, [apiBase, token]);
+
+  const disconnect = useCallback(() => {
+    wsRef.current?.close();
+    wsRef.current = null;
+    setStatus("disconnected");
+    setFrames(0);
+  }, []);
+
+  useEffect(() => () => wsRef.current?.close(), []);
+
+  return { status, frames, connect, disconnect };
+}
+
+type LinkTab = "ethernet" | "can" | "serial";
+
 export default function HermesOta() {
   const {
-    connected, brokerState, boards, firmware, sessions, events,
-    uploadFirmware, startOta, abortOta, startBroker, stopBroker, refreshBoards,
+    connected, brokerState, boards, sessions, events, config, token,
+    firmwareLibrary, activeFirmwareName, activeFirmware,
+    uploadFirmware, activateFirmware, deleteFirmware,
+    bulkTransport, setBulkTransport, tcpPushState, startTcpPush, stopTcpPush,
+    serialPorts, refreshSerialPorts, serialLinkState, connectSerial, disconnectSerial,
+    startOta, abortOta, startBroker, stopBroker, refreshBoards,
   } = useHermes();
 
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [uploading, setUploading] = useState(false);
   const fileRef = useRef<HTMLInputElement | null>(null);
+
+  const [linkTab, setLinkTab] = useState<LinkTab>("ethernet");
+  const [serialPort, setSerialPort] = useState<string>("");
+  const [serialBaud, setSerialBaud] = useState<number>(115200);
+  const canBridge = useCanBridge(config.apiBase, token);
 
   const onlineBoards = useMemo(() => boards.filter((b) => b.online), [boards]);
   const activeSessions = useMemo(
@@ -100,16 +160,16 @@ export default function HermesOta() {
   }, [uploadFirmware]);
 
   const onStart = useCallback(async () => {
-    if (!firmware) return toast.error("Load a firmware file first");
+    if (!activeFirmwareName) return toast.error("Load or activate a firmware image first");
     const ids = [...selected];
     if (ids.length === 0) return toast.error("Select at least one board");
     try {
-      const res = await startOta(ids);
+      const res = await startOta(ids, activeFirmwareName);
       toast.success(`OTA started on ${res.sessions.length} board(s)`);
     } catch (err) {
       toast.error("Start failed", { description: String(err) });
     }
-  }, [firmware, selected, startOta]);
+  }, [activeFirmwareName, selected, startOta]);
 
   const onAbort = useCallback(async (s: OtaSession) => {
     try {
@@ -120,17 +180,35 @@ export default function HermesOta() {
     }
   }, [abortOta]);
 
+  const onToggleBulkTransport = useCallback(async (mode: "http" | "tcp") => {
+    try {
+      await setBulkTransport(mode);
+    } catch (err) {
+      toast.error("Transport switch failed", { description: String(err) });
+    }
+  }, [setBulkTransport]);
+
+  const onSerialConnect = useCallback(async () => {
+    if (!serialPort) return toast.error("Pick a serial port first");
+    try {
+      await connectSerial(serialPort, serialBaud);
+      toast.success(`Connected ${serialPort} @ ${serialBaud} baud`);
+    } catch (err) {
+      toast.error("Serial connect failed", { description: String(err) });
+    }
+  }, [serialPort, serialBaud, connectSerial]);
+
   // ── render
   return (
     <div className="space-y-4 max-w-[1500px] mx-auto">
       {/* Header */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-center gap-3">
-          <UploadCloud className="h-6 w-6 text-primary" />
+          <img src={logo} alt="Hermes" className="h-8 w-8" />
           <div>
             <h1 className="text-xl font-bold tracking-tight">Hermes OTA</h1>
             <p className="text-xs text-muted-foreground">
-              MQTT control · HTTPS bulk · ECDSA signature · dual-bank rollback
+              MQTT control · HTTP/TCP bulk transfer · CAN/USB/UART board link · ECDSA signature · dual-bank rollback
             </p>
           </div>
         </div>
@@ -155,7 +233,7 @@ export default function HermesOta() {
       <Card>
         <CardHeader className="pb-2">
           <CardTitle className="text-sm flex items-center gap-2">
-            <ServerCog className="h-4 w-4" /> MQTT Broker
+            <ServerCog className="h-4 w-4" /> MQTT Broker <span className="text-[10px] text-muted-foreground font-normal">(control plane)</span>
           </CardTitle>
         </CardHeader>
         <CardContent className="flex items-center gap-2 text-xs">
@@ -174,42 +252,203 @@ export default function HermesOta() {
         </CardContent>
       </Card>
 
-      {/* Firmware */}
+      {/* Bulk transport */}
       <Card>
         <CardHeader className="pb-2">
           <CardTitle className="text-sm flex items-center gap-2">
-            <FileUp className="h-4 w-4" /> Firmware image
+            <UploadCloud className="h-4 w-4" /> Bulk Transport <span className="text-[10px] text-muted-foreground font-normal">(firmware bytes)</span>
+          </CardTitle>
+        </CardHeader>
+        <CardContent className="flex flex-wrap items-center gap-2 text-xs">
+          <Button size="sm" variant={bulkTransport === "http" ? "default" : "outline"} onClick={() => onToggleBulkTransport("http")}>
+            HTTP
+          </Button>
+          <Button size="sm" variant={bulkTransport === "tcp" ? "default" : "outline"} onClick={() => onToggleBulkTransport("tcp")}>
+            Raw TCP
+          </Button>
+          {bulkTransport === "tcp" && (
+            <>
+              <Button onClick={() => startTcpPush()} disabled={tcpPushState.state === "running" || tcpPushState.state === "starting"} size="sm" variant="outline">
+                Start TCP server
+              </Button>
+              <Button onClick={() => stopTcpPush()} disabled={tcpPushState.state === "stopped"} size="sm" variant="ghost">
+                Stop TCP server
+              </Button>
+              <Badge variant="outline" className={
+                tcpPushState.state === "running" ? "border-emerald-500/40 text-emerald-400" :
+                tcpPushState.state === "error" ? "border-red-500/40 text-red-400" :
+                "border-muted-foreground/40 text-muted-foreground"
+              }>
+                {tcpPushState.state}{tcpPushState.port ? ` · port ${tcpPushState.port}` : ""}
+              </Badge>
+            </>
+          )}
+          <span className="text-muted-foreground ml-auto">control plane stays MQTT-only — this only changes how the .bin itself is fetched</span>
+        </CardContent>
+      </Card>
+
+      {/* Board Link */}
+      <Card>
+        <CardHeader className="pb-2">
+          <CardTitle className="text-sm flex items-center gap-2">
+            <Network className="h-4 w-4" /> Board Link <span className="text-[10px] text-muted-foreground font-normal">(how a board reaches this host)</span>
           </CardTitle>
         </CardHeader>
         <CardContent className="space-y-3">
+          <div className="flex flex-wrap gap-1.5">
+            <Button size="sm" variant={linkTab === "ethernet" ? "default" : "outline"} className="h-7 text-[11px] gap-1" onClick={() => setLinkTab("ethernet")}>
+              <Wifi className="h-3 w-3" /> Ethernet / MQTT
+            </Button>
+            <Button size="sm" variant={linkTab === "can" ? "default" : "outline"} className="h-7 text-[11px] gap-1" onClick={() => setLinkTab("can")}>
+              <Activity className="h-3 w-3" /> CAN bus
+            </Button>
+            <Button size="sm" variant={linkTab === "serial" ? "default" : "outline"} className="h-7 text-[11px] gap-1" onClick={() => setLinkTab("serial")}>
+              <Usb className="h-3 w-3" /> USB / UART
+            </Button>
+            <Button size="sm" variant="outline" disabled className="h-7 text-[11px] gap-1 opacity-50" title="Planned — needs OS BLE pairing support">
+              <Bluetooth className="h-3 w-3" /> BLE (planned)
+            </Button>
+            <Button size="sm" variant="outline" disabled className="h-7 text-[11px] gap-1 opacity-50" title="Planned — needs Modbus register mapping">
+              <Waves className="h-3 w-3" /> RS-485 (planned)
+            </Button>
+          </div>
+
+          {linkTab === "ethernet" && (
+            <div className="text-xs text-muted-foreground p-3 border border-dashed rounded">
+              Default link for every board — boards announce and receive OTA commands directly over
+              MQTT/IP. No setup needed; this is what the Fleet list below already shows.
+            </div>
+          )}
+
+          {linkTab === "can" && (
+            <div className="flex items-center gap-2 text-xs">
+              <span className={`h-2 w-2 rounded-full ${canBridge.status === "connected" ? "bg-emerald-400 animate-pulse" : "bg-muted-foreground/40"}`} />
+              <span className="font-mono">{canBridge.status}</span>
+              <span className="text-muted-foreground font-mono">{canBridge.frames} frames</span>
+              {canBridge.status === "connected" ? (
+                <Button onClick={canBridge.disconnect} size="sm" variant="ghost" className="h-7 text-[11px]">Disconnect</Button>
+              ) : (
+                <Button onClick={canBridge.connect} size="sm" variant="outline" className="h-7 text-[11px]" disabled={canBridge.status === "connecting"}>
+                  {canBridge.status === "connecting" ? <Loader2 className="h-3 w-3 mr-1 animate-spin" /> : null}
+                  Connect bridge
+                </Button>
+              )}
+              <span className="text-muted-foreground">— telemetry bridge only (DI/DO); OTA control still goes over MQTT for these boards</span>
+            </div>
+          )}
+
+          {linkTab === "serial" && (
+            <div className="space-y-2">
+              <div className="flex flex-wrap items-center gap-2 text-xs">
+                <Select value={serialPort} onValueChange={setSerialPort} disabled={serialLinkState.state === "connected"}>
+                  <SelectTrigger className="h-8 w-56"><SelectValue placeholder="Select a COM port" /></SelectTrigger>
+                  <SelectContent>
+                    {serialPorts.map((p) => (
+                      <SelectItem key={p.port} value={p.port}>
+                        {p.port} {p.description ? `— ${p.description}` : ""}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+                <Select value={String(serialBaud)} onValueChange={(v) => setSerialBaud(Number(v))} disabled={serialLinkState.state === "connected"}>
+                  <SelectTrigger className="h-8 w-32"><SelectValue /></SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="9600">9600</SelectItem>
+                    <SelectItem value="115200">115200</SelectItem>
+                    <SelectItem value="230400">230400</SelectItem>
+                    <SelectItem value="460800">460800</SelectItem>
+                    <SelectItem value="921600">921600</SelectItem>
+                  </SelectContent>
+                </Select>
+                <Button onClick={() => refreshSerialPorts()} size="sm" variant="ghost" className="h-8 gap-1 text-[11px]">
+                  <RefreshCw className="h-3 w-3" /> Refresh
+                </Button>
+                {serialLinkState.state === "connected" ? (
+                  <Button onClick={() => disconnectSerial()} size="sm" variant="ghost" className="h-8 text-[11px] gap-1">
+                    <Plug className="h-3 w-3" /> Disconnect
+                  </Button>
+                ) : (
+                  <Button onClick={onSerialConnect} size="sm" className="h-8 text-[11px] gap-1">
+                    <Plug className="h-3 w-3" /> Connect
+                  </Button>
+                )}
+                <Badge variant="outline" className={serialLinkState.state === "connected" ? "border-emerald-500/40 text-emerald-400" : "border-muted-foreground/40 text-muted-foreground"}>
+                  {serialLinkState.state}{serialLinkState.board_id ? ` · ${serialLinkState.board_id}` : ""}
+                </Badge>
+              </div>
+              {serialPorts.length === 0 && (
+                <div className="text-[11px] text-muted-foreground">
+                  No serial ports detected. Plug in a USB-serial adapter and click Refresh.
+                  Requires <code className="font-mono">pyserial</code> on the backend.
+                </div>
+              )}
+              <div className="text-[11px] text-muted-foreground">
+                USB and UART are the same link — both are just COM ports. The board on the other end
+                must speak the 2-byte length-prefixed protobuf framing documented in <code className="font-mono">ota/serial_link.py</code>.
+              </div>
+            </div>
+          )}
+        </CardContent>
+      </Card>
+
+      {/* Firmware library */}
+      <Card>
+        <CardHeader className="pb-2">
+          <CardTitle className="text-sm flex items-center gap-2">
+            <FileUp className="h-4 w-4" /> Firmware Library
+          </CardTitle>
+        </CardHeader>
+        <CardContent className="space-y-2">
           <div className="flex items-center gap-2">
             <input ref={fileRef} type="file" accept=".bin" onChange={onPickFile} className="hidden" />
             <Button onClick={() => fileRef.current?.click()} disabled={uploading} size="sm" className="gap-1">
               {uploading ? <Loader2 className="h-3 w-3 animate-spin" /> : <FileUp className="h-3 w-3" />}
               Load .bin
             </Button>
-            {firmware ? (
-              <div className="text-[11px] font-mono text-muted-foreground flex flex-wrap gap-3">
-                <span><b className="text-foreground">{firmware.filename}</b></span>
-                <span>hw=0x{firmware.hw_type.toString(16).padStart(4, "0")}</span>
-                <span>v{firmware.fw_version}</span>
-                <span>{fmtBytes(firmware.image_size)}</span>
-                <span>crc32={firmware.image_crc32}</span>
-                <span>sha256={firmware.image_sha256.slice(0, 16)}…</span>
-                {firmware.signed ? (
-                  <span className="text-emerald-400 flex items-center gap-1">
-                    <ShieldCheck className="h-3 w-3" /> signed
-                  </span>
-                ) : (
-                  <span className="text-amber-400 flex items-center gap-1">
-                    <AlertTriangle className="h-3 w-3" /> dev (unsigned)
-                  </span>
-                )}
-              </div>
-            ) : (
-              <span className="text-xs text-muted-foreground">No image loaded. Use a `.bin` produced by ota/sign_image.py.</span>
-            )}
+            <span className="text-xs text-muted-foreground">
+              Add as many signed images as you like — pick which one is active before starting OTA.
+            </span>
           </div>
+
+          {firmwareLibrary.length === 0 ? (
+            <div className="text-xs text-muted-foreground p-3 border border-dashed rounded">
+              No images loaded. Use a `.bin` produced by ota/sign_image.py.
+            </div>
+          ) : (
+            <div className="space-y-1">
+              {firmwareLibrary.map((f) => (
+                <div
+                  key={f.filename}
+                  className={`flex items-center gap-3 px-3 py-2 rounded border text-[11px] font-mono ${
+                    f.filename === activeFirmwareName ? "border-primary bg-primary/10" : "border-border"
+                  }`}
+                >
+                  <span className="w-40 truncate text-foreground font-semibold">{f.filename}</span>
+                  <span>hw=0x{f.hw_type.toString(16).padStart(4, "0")}</span>
+                  <span>v{f.fw_version}</span>
+                  <span>{fmtBytes(f.image_size)}</span>
+                  <span>sha256={f.image_sha256.slice(0, 12)}…</span>
+                  {f.signed ? (
+                    <span className="text-emerald-400 flex items-center gap-1"><ShieldCheck className="h-3 w-3" /> signed</span>
+                  ) : (
+                    <span className="text-amber-400 flex items-center gap-1"><AlertTriangle className="h-3 w-3" /> dev</span>
+                  )}
+                  <span className="ml-auto flex items-center gap-1">
+                    {f.filename === activeFirmwareName ? (
+                      <Badge variant="outline" className="border-primary/40 text-primary">active</Badge>
+                    ) : (
+                      <Button size="sm" variant="ghost" className="h-6 text-[10px]" onClick={() => activateFirmware(f.filename)}>
+                        Activate
+                      </Button>
+                    )}
+                    <Button size="sm" variant="ghost" className="h-6 w-6 p-0 text-red-400" onClick={() => deleteFirmware(f.filename)}>
+                      <Trash2 className="h-3 w-3" />
+                    </Button>
+                  </span>
+                </div>
+              ))}
+            </div>
+          )}
         </CardContent>
       </Card>
 
@@ -220,6 +459,9 @@ export default function HermesOta() {
             <span className="flex items-center gap-2">
               <Cpu className="h-4 w-4" /> Fleet · {onlineBoards.length}/{boards.length} online ·
               {selected.size} selected
+              {activeFirmware && (
+                <span className="text-muted-foreground font-normal">— deploying v{activeFirmware.fw_version}</span>
+              )}
             </span>
             <span className="flex gap-1">
               <Button onClick={selectAll} size="sm" variant="ghost" className="h-6 text-[10px]">
@@ -228,7 +470,7 @@ export default function HermesOta() {
               <Button onClick={selectNone} size="sm" variant="ghost" className="h-6 text-[10px]">
                 Clear
               </Button>
-              <Button onClick={onStart} disabled={!firmware || selected.size === 0} size="sm" className="gap-1">
+              <Button onClick={onStart} disabled={!activeFirmware || selected.size === 0} size="sm" className="gap-1">
                 <Play className="h-3 w-3" />
                 Start OTA
               </Button>

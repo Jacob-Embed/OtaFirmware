@@ -1,5 +1,6 @@
 import React, { createContext, useContext, useState, useEffect, useRef } from "react";
 import { listen } from "@tauri-apps/api/event";
+import { useHermes } from "@/contexts/HermesContext";
 
 export interface Interaction {
   type: 'tx' | 'rx';
@@ -47,6 +48,12 @@ const readStoredEndpoint = (): ActiveEndpoint | null => {
 };
 
 export const TcpProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
+  const { token } = useHermes();
+  // /ws/bus now requires auth — read via ref so connect() (a stable function,
+  // not a hook) always sees the latest token without being redeclared.
+  const tokenRef = useRef(token);
+  tokenRef.current = token;
+
   const [feed, setFeed] = useState<Interaction[]>([]);
   const [status, setStatus] = useState("Disconnected");
   const [activeEndpoint, setActiveEndpoint] = useState<ActiveEndpoint | null>(() => readStoredEndpoint());
@@ -109,7 +116,9 @@ export const TcpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       // Hermes: everything routes through the same MQTT bridge on port 8100.
       // The bridge connects to the in-process amqtt broker on localhost:1883
       // and translates WS frame strings ↔ MQTT topics `hermes/board-XXX/can/*`.
-      const wsUrl = "ws://localhost:8100/ws/bus";
+      const wsUrl = tokenRef.current
+        ? `ws://localhost:8100/ws/bus?token=${encodeURIComponent(tokenRef.current)}`
+        : "ws://localhost:8100/ws/bus";
 
       setStatus(protocol === "mqtt"
         ? `Bridge: Connecting MQTT broker ${ip}:${port}...`

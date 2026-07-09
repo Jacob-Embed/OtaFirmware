@@ -7,6 +7,7 @@ Schema:
     input_rule      — input-emitter rules per board
     ota_session     — every OTA attempt (alive + historical)
     audit_log       — append-only event log for compliance / debugging
+    users           — operator accounts (see ota/auth.py for hashing/JWT)
 
 Connection: psycopg 3, one long-lived connection in autocommit mode, guarded
 by a re-entrant lock so MQTT callbacks (running in paho's thread) and FastAPI
@@ -106,6 +107,13 @@ CREATE TABLE IF NOT EXISTS audit_log (
 );
 CREATE INDEX IF NOT EXISTS idx_audit_log_ts ON audit_log(ts);
 CREATE INDEX IF NOT EXISTS idx_audit_log_event ON audit_log(event_type);
+
+CREATE TABLE IF NOT EXISTS users (
+    id              BIGSERIAL PRIMARY KEY,
+    username        TEXT      NOT NULL UNIQUE,
+    password_hash   TEXT      NOT NULL,
+    created_at      DOUBLE PRECISION NOT NULL
+);
 """
 
 
@@ -385,3 +393,22 @@ def list_ota_sessions(board_id: Optional[str] = None, limit: int = 200) -> List[
 
 def get_ota_session(session_id: str) -> Optional[Dict[str, Any]]:
     return _q_one("SELECT * FROM ota_session WHERE session_id=%s", (session_id,))
+
+
+# ── users ───────────────────────────────────────────────────────────────
+
+def create_user(username: str, password_hash: str) -> Dict[str, Any]:
+    row = _q_one(
+        "INSERT INTO users (username, password_hash, created_at) VALUES (%s, %s, %s) RETURNING id, username, created_at",
+        (username, password_hash, time.time()),
+    )
+    audit("USER_SIGNUP", f"username={username}")
+    return dict(row) if row else {}
+
+
+def get_user_by_username(username: str) -> Optional[Dict[str, Any]]:
+    return _q_one("SELECT * FROM users WHERE username=%s", (username,))
+
+
+def get_user_by_id(user_id: int) -> Optional[Dict[str, Any]]:
+    return _q_one("SELECT id, username, created_at FROM users WHERE id=%s", (user_id,))
