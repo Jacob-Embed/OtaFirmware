@@ -1,21 +1,8 @@
 import {
-  LayoutDashboard,
-  Plug,
-  Send,
-  Server,
-  ScrollText,
-  Settings,
-  Radio,
-  ToggleLeft,
-  SlidersHorizontal,
-  Activity,
-  Usb,
   UploadCloud,
-  ListChecks,
-  Timer,
+  Settings,
 } from "lucide-react";
 import { NavLink } from "@/components/NavLink";
-import { useLocation } from "react-router-dom";
 import {
   Sidebar,
   SidebarContent,
@@ -29,40 +16,17 @@ import {
   SidebarFooter,
   useSidebar,
 } from "@/components/ui/sidebar";
-import { useTcpStream } from "@/hooks/useTcpStream";
 import { useHermes } from "@/contexts/HermesContext";
+import logo from "@/assets/hermes-logo.svg";
 
 const mainItems = [
-  { title: "Dashboard", url: "/", icon: LayoutDashboard },
-  { title: "Connect", url: "/connect", icon: Plug },
-];
-
-const controlItems = [
-  { title: "Sequence", url: "/sequence", icon: ListChecks },
-  { title: "Timing", url: "/timing", icon: Timer },
-  { title: "Board Control", url: "/board-control", icon: ToggleLeft },
-  { title: "Board Configuration", url: "/board-config", icon: SlidersHorizontal },
-  { title: "Send Data", url: "/send-data", icon: Send },
-];
-
-const monitorItems = [
-  { title: "Server Monitor", url: "/server-monitor", icon: Server },
-  { title: "Logs", url: "/logs", icon: ScrollText },
-];
-
-const firmwareItems = [
-  { title: "OTA", url: "/ota", icon: UploadCloud },
+  { title: "OTA", url: "/", icon: UploadCloud },
 ];
 
 export function AppSidebar() {
   const { state } = useSidebar();
   const collapsed = state === "collapsed";
-  const location = useLocation();
-  const { status, activeEndpoint } = useTcpStream();
   const hermes = useHermes();
-
-  const isConnected = status.includes("Streaming") || status.includes("CONNECTED") || status.includes("ACTIVE");
-  const isUsbCan = activeEndpoint?.protocol === "usb-can";
 
   const renderGroup = (label: string, items: typeof mainItems) => (
     <SidebarGroup>
@@ -93,20 +57,17 @@ export function AppSidebar() {
     <Sidebar collapsible="icon">
       <SidebarHeader className="p-4">
         <div className="flex items-center gap-2">
-          <Radio className="h-6 w-6 text-primary shrink-0" />
+          <img src={logo} alt="Hermes" className="h-7 w-7 shrink-0" />
           {!collapsed && (
             <div className="leading-tight">
-              <div className="font-bold text-lg tracking-tight">Hermes</div>
-              <div className="text-[10px] text-muted-foreground -mt-0.5">MQTT · Ethernet · OTA</div>
+              <div className="font-bold text-lg tracking-tight">Hermes OTA</div>
+              <div className="text-[10px] text-muted-foreground -mt-0.5">MQTT · HTTP · TCP · CAN · USB · UART</div>
             </div>
           )}
         </div>
       </SidebarHeader>
       <SidebarContent>
         {renderGroup("Main", mainItems)}
-        {renderGroup("Control", controlItems)}
-        {renderGroup("Monitor", monitorItems)}
-        {renderGroup("Firmware", firmwareItems)}
         <SidebarGroup>
           <SidebarGroupContent>
             <SidebarMenu>
@@ -137,15 +98,6 @@ export function AppSidebar() {
           <div className="text-[10px] text-muted-foreground font-mono">
             fleet · {hermes.boards.filter((b: { online: boolean }) => b.online).length}/{hermes.boards.length} online
           </div>
-          {/* Legacy CAN bus bridge (only shows if user opens it from /connect) */}
-          {isConnected && (
-            <div className="flex items-center gap-2 text-[10px] pt-1 border-t border-border/10">
-              {isUsbCan ? <Usb className="h-3 w-3 text-amber-400" /> : <Activity className="h-3 w-3 text-amber-400" />}
-              <span className="text-amber-400 font-mono truncate">
-                bus: {isUsbCan ? activeEndpoint?.comPort : `${activeEndpoint?.ip}:${activeEndpoint?.port}`}
-              </span>
-            </div>
-          )}
         </SidebarFooter>
       )}
     </Sidebar>

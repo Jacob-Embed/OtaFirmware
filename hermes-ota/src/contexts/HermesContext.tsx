@@ -15,6 +15,7 @@ const DEFAULT_WS = "ws://127.0.0.1:8100/ws/events";
 const LS_KEY = "hermes.config.v1";
 
 export type BrokerState = "stopped" | "starting" | "running" | "error";
+export type BulkTransport = "http" | "tcp";
 
 export interface Board {
   board_id: string;
@@ -59,6 +60,26 @@ export interface HermesEvent {
   board_id?: string;
 }
 
+export interface TcpPushState {
+  state: BrokerState;
+  error: string | null;
+  port: number | null;
+}
+
+export interface SerialPortInfo {
+  port: string;
+  description: string;
+  manufacturer: string;
+}
+
+export interface SerialLinkState {
+  state: "disconnected" | "connected" | "error";
+  error: string | null;
+  port: string | null;
+  baud: number | null;
+  board_id: string | null;
+}
+
 interface HermesConfig {
   apiBase: string;
   wsUrl: string;
@@ -70,13 +91,34 @@ interface HermesContextValue {
   connected: boolean;
   brokerState: BrokerState;
   boards: Board[];
-  firmware: FirmwareInfo | null;
   sessions: OtaSession[];
   events: HermesEvent[];
-  // actions
-  refreshBoards: () => Promise<void>;
+
+  // Firmware library (multiple images)
+  firmwareLibrary: FirmwareInfo[];
+  activeFirmwareName: string | null;
+  activeFirmware: FirmwareInfo | null;
   uploadFirmware: (file: File) => Promise<FirmwareInfo>;
-  startOta: (boardIds: string[]) => Promise<{ sessions: OtaSession[] }>;
+  activateFirmware: (filename: string) => Promise<void>;
+  deleteFirmware: (filename: string) => Promise<void>;
+
+  // Bulk transport — HTTP file server vs raw TCP push
+  bulkTransport: BulkTransport;
+  setBulkTransport: (mode: BulkTransport) => Promise<void>;
+  tcpPushState: TcpPushState;
+  startTcpPush: () => Promise<void>;
+  stopTcpPush: () => Promise<void>;
+
+  // Board link — USB / UART serial gateway (CAN is handled by the existing /ws/bus bridge)
+  serialPorts: SerialPortInfo[];
+  refreshSerialPorts: () => Promise<void>;
+  serialLinkState: SerialLinkState;
+  connectSerial: (port: string, baud: number, boardId?: string) => Promise<void>;
+  disconnectSerial: () => Promise<void>;
+
+  // Fleet / OTA
+  refreshBoards: () => Promise<void>;
+  startOta: (boardIds: string[], firmwareFilename?: string) => Promise<{ sessions: OtaSession[] }>;
   abortOta: (sessionId: string) => Promise<void>;
   startBroker: () => Promise<void>;
   stopBroker: () => Promise<void>;
@@ -102,9 +144,20 @@ export function HermesProvider({ children }: { children: ReactNode }) {
   const [connected, setConnected] = useState(false);
   const [brokerState, setBrokerState] = useState<BrokerState>("stopped");
   const [boards, setBoards] = useState<Board[]>([]);
-  const [firmware, setFirmware] = useState<FirmwareInfo | null>(null);
   const [sessions, setSessions] = useState<OtaSession[]>([]);
   const [events, setEvents] = useState<HermesEvent[]>([]);
+
+  const [firmwareLibrary, setFirmwareLibrary] = useState<FirmwareInfo[]>([]);
+  const [activeFirmwareName, setActiveFirmwareName] = useState<string | null>(null);
+
+  const [bulkTransport, setBulkTransportState] = useState<BulkTransport>("http");
+  const [tcpPushState, setTcpPushState] = useState<TcpPushState>({ state: "stopped", error: null, port: null });
+
+  const [serialPorts, setSerialPorts] = useState<SerialPortInfo[]>([]);
+  const [serialLinkState, setSerialLinkState] = useState<SerialLinkState>({
+    state: "disconnected", error: null, port: null, baud: null, board_id: null,
+  });
+
   const wsRef = useRef<WebSocket | null>(null);
   const reconnectRef = useRef<number | null>(null);
 
@@ -147,17 +200,58 @@ export function HermesProvider({ children }: { children: ReactNode }) {
       const fd = new FormData();
       fd.append("file", file);
       const info = await api("/firmware", { method: "POST", body: fd });
-      setFirmware(info);
+      setFirmwareLibrary((prev) => [...prev.filter((f) => f.filename !== info.filename), info]);
+      setActiveFirmwareName(info.filename);
       return info;
     },
     [api],
   );
 
+  const activateFirmware = useCallback(async (filename: string) => {
+    await api(`/firmware/${encodeURIComponent(filename)}/activate`, { method: "POST" });
+    setActiveFirmwareName(filename);
+  }, [api]);
+
+  const deleteFirmware = useCallback(async (filename: string) => {
+    const res = await api(`/firmware/${encodeURIComponent(filename)}`, { method: "DELETE" });
+    setFirmwareLibrary((prev) => prev.filter((f) => f.filename !== filename));
+    setActiveFirmwareName(res?.active ?? null);
+  }, [api]);
+
+  const setBulkTransport = useCallback(async (mode: BulkTransport) => {
+    await api("/transport/bulk", { method: "POST", body: JSON.stringify({ mode }) });
+    setBulkTransportState(mode);
+  }, [api]);
+
+  const startTcpPush = useCallback(async () => {
+    await api("/transport/tcp/start", { method: "POST" });
+  }, [api]);
+
+  const stopTcpPush = useCallback(async () => {
+    await api("/transport/tcp/stop", { method: "POST" });
+  }, [api]);
+
+  const refreshSerialPorts = useCallback(async () => {
+    const data = await api("/link/serial/ports");
+    setSerialPorts(data?.ports ?? []);
+  }, [api]);
+
+  const connectSerial = useCallback(async (port: string, baud: number, boardId?: string) => {
+    await api("/link/serial/connect", {
+      method: "POST",
+      body: JSON.stringify({ port, baud, board_id: boardId || undefined }),
+    });
+  }, [api]);
+
+  const disconnectSerial = useCallback(async () => {
+    await api("/link/serial/disconnect", { method: "POST" });
+  }, [api]);
+
   const startOta = useCallback(
-    async (boardIds: string[]) => {
+    async (boardIds: string[], firmwareFilename?: string) => {
       const result = await api("/ota/start", {
         method: "POST",
-        body: JSON.stringify({ board_ids: boardIds }),
+        body: JSON.stringify({ board_ids: boardIds, firmware_filename: firmwareFilename }),
       });
       return result;
     },
@@ -193,10 +287,7 @@ export function HermesProvider({ children }: { children: ReactNode }) {
           setConnected(true);
           // bootstrap state
           refreshBoards().catch(() => undefined);
-          fetch(`${config.apiBase}/firmware/current`)
-            .then((r) => (r.ok ? r.json() : null))
-            .then((info) => info && setFirmware(info))
-            .catch(() => undefined);
+          refreshSerialPorts().catch(() => undefined);
           fetch(`${config.apiBase}/broker/state`)
             .then((r) => (r.ok ? r.json() : null))
             .then((s) => s?.state && setBrokerState(s.state))
@@ -232,8 +323,18 @@ export function HermesProvider({ children }: { children: ReactNode }) {
               case "broker_state":
                 setBrokerState(msg.state);
                 break;
-              case "firmware":
-                setFirmware(msg.firmware);
+              case "firmware_library":
+                setFirmwareLibrary(msg.items ?? []);
+                setActiveFirmwareName(msg.active ?? null);
+                break;
+              case "bulk_transport":
+                setBulkTransportState(msg.mode);
+                break;
+              case "tcp_push_state":
+                setTcpPushState((prev) => ({ ...prev, state: msg.state }));
+                break;
+              case "serial_link_state":
+                setSerialLinkState((prev) => ({ ...prev, state: msg.state === "connected" ? "connected" : "disconnected", board_id: msg.board_id ?? null }));
                 break;
               case "event":
                 setEvents((prev) => [
@@ -265,7 +366,20 @@ export function HermesProvider({ children }: { children: ReactNode }) {
       if (reconnectRef.current !== null) window.clearTimeout(reconnectRef.current);
       wsRef.current?.close();
     };
-  }, [config.wsUrl, config.apiBase, refreshBoards]);
+  }, [config.wsUrl, config.apiBase, refreshBoards, refreshSerialPorts]);
+
+  // Poll the TCP push server + serial link REST state occasionally — the WS
+  // events cover changes, but a fresh page load needs an initial snapshot too.
+  useEffect(() => {
+    if (!connected) return;
+    api("/transport/tcp/state").then((s) => s && setTcpPushState(s)).catch(() => undefined);
+    api("/link/serial/state").then((s) => s && setSerialLinkState(s)).catch(() => undefined);
+  }, [connected, api]);
+
+  const activeFirmware = useMemo(
+    () => firmwareLibrary.find((f) => f.filename === activeFirmwareName) ?? null,
+    [firmwareLibrary, activeFirmwareName],
+  );
 
   const value = useMemo<HermesContextValue>(
     () => ({
@@ -274,19 +388,36 @@ export function HermesProvider({ children }: { children: ReactNode }) {
       connected,
       brokerState,
       boards,
-      firmware,
       sessions,
       events,
-      refreshBoards,
+      firmwareLibrary,
+      activeFirmwareName,
+      activeFirmware,
       uploadFirmware,
+      activateFirmware,
+      deleteFirmware,
+      bulkTransport,
+      setBulkTransport,
+      tcpPushState,
+      startTcpPush,
+      stopTcpPush,
+      serialPorts,
+      refreshSerialPorts,
+      serialLinkState,
+      connectSerial,
+      disconnectSerial,
+      refreshBoards,
       startOta,
       abortOta,
       startBroker,
       stopBroker,
     }),
     [
-      config, setConfig, connected, brokerState, boards, firmware, sessions, events,
-      refreshBoards, uploadFirmware, startOta, abortOta, startBroker, stopBroker,
+      config, setConfig, connected, brokerState, boards, sessions, events,
+      firmwareLibrary, activeFirmwareName, activeFirmware, uploadFirmware, activateFirmware, deleteFirmware,
+      bulkTransport, setBulkTransport, tcpPushState, startTcpPush, stopTcpPush,
+      serialPorts, refreshSerialPorts, serialLinkState, connectSerial, disconnectSerial,
+      refreshBoards, startOta, abortOta, startBroker, stopBroker,
     ],
   );
 

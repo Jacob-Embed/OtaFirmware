@@ -40,6 +40,9 @@ class Settings(BaseSettings):
     broker_client_host: str = "127.0.0.1"
     broker_client_port: int = 1883
 
+    # ── Raw-TCP bulk transport (alternative to the HTTP firmware file server) ──
+    tcp_push_port: int = 8102
+
     # ── MQTT auth (used when not using mTLS) ──
     broker_username: Optional[str] = None
     broker_password: Optional[str] = None

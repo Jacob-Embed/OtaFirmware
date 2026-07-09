@@ -1,10 +1,7 @@
-"""PostgreSQL persistence for Hermes — production storage.
+"""PostgreSQL persistence for Hermes OTA — production storage.
 
 Schema:
     boards          — fleet membership, last-known fw, anti-rollback ratchet
-    board_config    — operator-assigned name + DI/DO labels
-    timer_preset    — automation timers per board
-    input_rule      — input-emitter rules per board
     ota_session     — every OTA attempt (alive + historical)
     audit_log       — append-only event log for compliance / debugging
 
@@ -19,7 +16,6 @@ First-time setup:
 """
 from __future__ import annotations
 
-import json
 import threading
 import time
 from contextlib import contextmanager
@@ -46,37 +42,6 @@ CREATE TABLE IF NOT EXISTS boards (
     trial_mode          BOOLEAN     NOT NULL DEFAULT FALSE,
     last_committed_fw   TEXT        NOT NULL DEFAULT ''  -- anti-rollback ratchet
 );
-
-CREATE TABLE IF NOT EXISTS board_config (
-    board_id        TEXT PRIMARY KEY REFERENCES boards(board_id) ON DELETE CASCADE,
-    board_name      TEXT NOT NULL DEFAULT '',
-    output_names    JSONB NOT NULL DEFAULT '[]'::jsonb,    -- 15 strings
-    input_names     JSONB NOT NULL DEFAULT '[]'::jsonb,    -- 4 strings
-    updated_at      DOUBLE PRECISION NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS timer_preset (
-    id              BIGSERIAL PRIMARY KEY,
-    board_id        TEXT      NOT NULL REFERENCES boards(board_id) ON DELETE CASCADE,
-    name            TEXT      NOT NULL DEFAULT '',
-    outputs         JSONB     NOT NULL DEFAULT '[]'::jsonb,
-    enabled         BOOLEAN   NOT NULL DEFAULT TRUE,
-    created_at      DOUBLE PRECISION NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_timer_preset_board ON timer_preset(board_id);
-
-CREATE TABLE IF NOT EXISTS input_rule (
-    id              BIGSERIAL PRIMARY KEY,
-    board_id        TEXT      NOT NULL REFERENCES boards(board_id) ON DELETE CASCADE,
-    name            TEXT      NOT NULL DEFAULT '',
-    input_index     INTEGER   NOT NULL DEFAULT 0,
-    trigger         TEXT      NOT NULL DEFAULT 'high',
-    actions         JSONB     NOT NULL DEFAULT '[]'::jsonb,
-    enabled         BOOLEAN   NOT NULL DEFAULT TRUE,
-    linked_timer_id BIGINT    REFERENCES timer_preset(id) ON DELETE SET NULL,
-    created_at      DOUBLE PRECISION NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_input_rule_board ON input_rule(board_id);
 
 CREATE TABLE IF NOT EXISTS ota_session (
     session_id      TEXT      PRIMARY KEY,
@@ -226,123 +191,6 @@ def get_board(board_id: str) -> Optional[Dict[str, Any]]:
 
 def list_boards() -> List[Dict[str, Any]]:
     return _q("SELECT * FROM boards ORDER BY board_id")
-
-
-# ── board_config ────────────────────────────────────────────────────────
-
-def ensure_board_config(board_id: str) -> Dict[str, Any]:
-    with conn() as c, c.cursor() as cur:
-        cur.execute("SELECT * FROM board_config WHERE board_id=%s", (board_id,))
-        row = cur.fetchone()
-        if row is None:
-            cur.execute(
-                "INSERT INTO board_config (board_id, board_name, output_names, input_names, updated_at)"
-                " VALUES (%s,%s,%s::jsonb,%s::jsonb,%s)",
-                (board_id, board_id, json.dumps([""] * 15), json.dumps([""] * 4), time.time()),
-            )
-            cur.execute("SELECT * FROM board_config WHERE board_id=%s", (board_id,))
-            row = cur.fetchone()
-        return _decode_config(dict(row))
-
-
-def _decode_config(row: Dict[str, Any]) -> Dict[str, Any]:
-    # psycopg returns JSONB as already-parsed Python lists/dicts — no json.loads needed.
-    row["output_names"] = row.get("output_names") or []
-    row["input_names"] = row.get("input_names") or []
-    return row
-
-
-def update_board_config(board_id: str, board_name: Optional[str] = None,
-                        output_names: Optional[List[str]] = None,
-                        input_names: Optional[List[str]] = None) -> Dict[str, Any]:
-    ensure_board_config(board_id)
-    now = time.time()
-    if board_name is not None:
-        _exec("UPDATE board_config SET board_name=%s, updated_at=%s WHERE board_id=%s",
-              (board_name, now, board_id))
-    if output_names is not None:
-        _exec("UPDATE board_config SET output_names=%s::jsonb, updated_at=%s WHERE board_id=%s",
-              (json.dumps(output_names[:15]), now, board_id))
-    if input_names is not None:
-        _exec("UPDATE board_config SET input_names=%s::jsonb, updated_at=%s WHERE board_id=%s",
-              (json.dumps(input_names[:4]), now, board_id))
-    audit("CONFIG_UPDATE",
-          f"name={board_name} outs={'yes' if output_names else 'no'} ins={'yes' if input_names else 'no'}",
-          board_id=board_id)
-    row = _q_one("SELECT * FROM board_config WHERE board_id=%s", (board_id,))
-    return _decode_config(dict(row)) if row else {}
-
-
-# ── timer presets ───────────────────────────────────────────────────────
-
-def list_timer_presets(board_id: str) -> List[Dict[str, Any]]:
-    return [_decode_timer(r) for r in _q(
-        "SELECT * FROM timer_preset WHERE board_id=%s ORDER BY id", (board_id,))]
-
-
-def _decode_timer(row: Dict[str, Any]) -> Dict[str, Any]:
-    row["outputs"] = row.get("outputs") or []
-    row["enabled"] = bool(row.get("enabled"))
-    return row
-
-
-def create_timer_preset(board_id: str, name: str, outputs: List[dict],
-                        enabled: bool = True) -> Dict[str, Any]:
-    with conn() as c, c.cursor() as cur:
-        cur.execute(
-            "INSERT INTO timer_preset (board_id, name, outputs, enabled, created_at)"
-            " VALUES (%s,%s,%s::jsonb,%s,%s) RETURNING *",
-            (board_id, name, json.dumps(outputs), enabled, time.time()),
-        )
-        row = cur.fetchone()
-    audit("TIMER_CREATE", f"name={name}", board_id=board_id)
-    return _decode_timer(dict(row))
-
-
-def delete_timer_preset(timer_id: int) -> None:
-    _exec("DELETE FROM timer_preset WHERE id=%s", (timer_id,))
-    audit("TIMER_DELETE", f"id={timer_id}")
-
-
-def toggle_timer_preset(timer_id: int) -> None:
-    _exec("UPDATE timer_preset SET enabled = NOT enabled WHERE id=%s", (timer_id,))
-
-
-# ── input rules ─────────────────────────────────────────────────────────
-
-def list_input_rules(board_id: str) -> List[Dict[str, Any]]:
-    return [_decode_rule(r) for r in _q(
-        "SELECT * FROM input_rule WHERE board_id=%s ORDER BY id", (board_id,))]
-
-
-def _decode_rule(row: Dict[str, Any]) -> Dict[str, Any]:
-    row["actions"] = row.get("actions") or []
-    row["enabled"] = bool(row.get("enabled"))
-    return row
-
-
-def create_input_rule(board_id: str, name: str, input_index: int, trigger: str,
-                      actions: List[dict], enabled: bool = True,
-                      linked_timer_id: Optional[int] = None) -> Dict[str, Any]:
-    with conn() as c, c.cursor() as cur:
-        cur.execute(
-            "INSERT INTO input_rule (board_id, name, input_index, trigger, actions, enabled, linked_timer_id, created_at)"
-            " VALUES (%s,%s,%s,%s,%s::jsonb,%s,%s,%s) RETURNING *",
-            (board_id, name, input_index, trigger, json.dumps(actions), enabled,
-             linked_timer_id, time.time()),
-        )
-        row = cur.fetchone()
-    audit("RULE_CREATE", f"name={name} input={input_index} trigger={trigger}", board_id=board_id)
-    return _decode_rule(dict(row))
-
-
-def delete_input_rule(rule_id: int) -> None:
-    _exec("DELETE FROM input_rule WHERE id=%s", (rule_id,))
-    audit("RULE_DELETE", f"id={rule_id}")
-
-
-def toggle_input_rule(rule_id: int) -> None:
-    _exec("UPDATE input_rule SET enabled = NOT enabled WHERE id=%s", (rule_id,))
 
 
 # ── OTA sessions ────────────────────────────────────────────────────────

@@ -5,14 +5,12 @@ import { Label } from "@/components/ui/label";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
 import { toast } from "sonner";
+import { useHermes } from "@/contexts/HermesContext";
 
 export default function SettingsPage() {
-  const [defaultIp, setDefaultIp] = useState("192.168.1.100");
-  const [defaultPort, setDefaultPort] = useState("5000");
-  const [timeout, setTimeout_] = useState("30");
-  const [autoRefresh, setAutoRefresh] = useState(true);
-  const [autoReconnect, setAutoReconnect] = useState(true);
-  const [realTimeUpdates, setRealTimeUpdates] = useState(true);
+  const { config, setConfig } = useHermes();
+  const [apiBase, setApiBase] = useState(config.apiBase);
+  const [wsUrl, setWsUrl] = useState(config.wsUrl);
   const [dark, setDark] = useState(() => document.documentElement.classList.contains("dark"));
 
   const toggleTheme = (val: boolean) => {
@@ -20,35 +18,35 @@ export default function SettingsPage() {
     document.documentElement.classList.toggle("dark", val);
   };
 
-  const save = () => toast.success("Settings saved");
+  const save = () => {
+    setConfig({ apiBase: apiBase.trim(), wsUrl: wsUrl.trim() });
+    toast.success("Backend settings saved", { description: "Reconnecting…" });
+  };
+
+  const dirty = apiBase !== config.apiBase || wsUrl !== config.wsUrl;
 
   return (
     <div className="space-y-6 max-w-2xl">
       <div>
         <h1 className="text-2xl font-bold tracking-tight">Settings</h1>
-        <p className="text-muted-foreground text-sm">Application configuration</p>
+        <p className="text-muted-foreground text-sm">Backend connection & preferences</p>
       </div>
 
       <Card className="glass-card">
         <CardHeader>
-          <CardTitle className="text-base">Connection Defaults</CardTitle>
-          <CardDescription>Default values for new connections</CardDescription>
+          <CardTitle className="text-base">Backend Connection</CardTitle>
+          <CardDescription>Where the OTA backend (ota/main.py) is reachable</CardDescription>
         </CardHeader>
         <CardContent className="space-y-4">
-          <div className="grid grid-cols-2 gap-4">
-            <div className="space-y-2">
-              <Label>Default IP</Label>
-              <Input value={defaultIp} onChange={(e) => setDefaultIp(e.target.value)} />
-            </div>
-            <div className="space-y-2">
-              <Label>Default Port</Label>
-              <Input value={defaultPort} onChange={(e) => setDefaultPort(e.target.value)} />
-            </div>
+          <div className="space-y-2">
+            <Label>REST API base URL</Label>
+            <Input value={apiBase} onChange={(e) => setApiBase(e.target.value)} placeholder="http://127.0.0.1:8100" />
           </div>
           <div className="space-y-2">
-            <Label>Timeout (seconds)</Label>
-            <Input value={timeout} onChange={(e) => setTimeout_(e.target.value)} type="number" />
+            <Label>Event WebSocket URL</Label>
+            <Input value={wsUrl} onChange={(e) => setWsUrl(e.target.value)} placeholder="ws://127.0.0.1:8100/ws/events" />
           </div>
+          <Button onClick={save} disabled={!dirty}>Save & Reconnect</Button>
         </CardContent>
       </Card>
 
@@ -64,31 +62,8 @@ export default function SettingsPage() {
             </div>
             <Switch checked={dark} onCheckedChange={toggleTheme} />
           </div>
-          <div className="flex items-center justify-between">
-            <div>
-              <Label>Auto-refresh</Label>
-              <p className="text-xs text-muted-foreground">Auto-update server monitor</p>
-            </div>
-            <Switch checked={autoRefresh} onCheckedChange={setAutoRefresh} />
-          </div>
-          <div className="flex items-center justify-between">
-            <div>
-              <Label>Auto-reconnect</Label>
-              <p className="text-xs text-muted-foreground">Reconnect automatically on disconnect</p>
-            </div>
-            <Switch checked={autoReconnect} onCheckedChange={setAutoReconnect} />
-          </div>
-          <div className="flex items-center justify-between">
-            <div>
-              <Label>Real-time Updates</Label>
-              <p className="text-xs text-muted-foreground">Enable live data streaming</p>
-            </div>
-            <Switch checked={realTimeUpdates} onCheckedChange={setRealTimeUpdates} />
-          </div>
         </CardContent>
       </Card>
-
-      <Button onClick={save}>Save Settings</Button>
     </div>
   );
 }
