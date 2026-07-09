@@ -1,0 +1,24 @@
+# Mosquitto ACL for the Hermes fleet.
+# Each connecting client is identified by the CN of its TLS client certificate
+# (because use_identity_as_username=true in mosquitto.conf).
+
+# ── The backend ──────────────────────────────────────────────────────────
+# Full read / publish across the hermes/ namespace.
+user hermes-api
+topic readwrite hermes/#
+
+# ── Boards ───────────────────────────────────────────────────────────────
+# Boards present a cert with CN like "board-001". This pattern lets each board
+# touch ONLY its own subtree and the broadcast 'all' fan-out.
+pattern read   hermes/%u/ota/cmd
+pattern read   hermes/%u/can/tx
+pattern read   hermes/all/can/tx
+pattern read   hermes/all/ota/cmd
+
+pattern write  hermes/%u/announce
+pattern write  hermes/%u/ota/status
+pattern write  hermes/%u/can/rx
+
+# Boards cannot see other boards' status / commands.
+pattern deny   hermes/+/ota/cmd
+pattern deny   hermes/+/can/tx
