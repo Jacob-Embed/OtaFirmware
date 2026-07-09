@@ -23,12 +23,13 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Set
 
 import paho.mqtt.client as mqtt
-from fastapi import FastAPI, File, HTTPException, Request, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi import Depends, FastAPI, File, HTTPException, Query, Request, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel
 
 from . import db
+from .auth import create_access_token, get_current_user, get_current_user_ws, hash_password, verify_password
 from .broker import BrokerManager
 from .config import get_settings
 from .image import (
@@ -117,6 +118,16 @@ class FirmwareInfo(BaseModel):
     build_timestamp: int
     signed: bool
     url: str
+
+
+class SignupReq(BaseModel):
+    username: str
+    password: str
+
+
+class LoginReq(BaseModel):
+    username: str
+    password: str
 
 
 class StartOtaReq(BaseModel):
@@ -599,8 +610,48 @@ async def health():
     }
 
 
+# ── Auth ──────────────────────────────────────────────────────────────────
+
+MIN_PASSWORD_LEN = 8
+
+
+@app.post("/auth/signup")
+async def auth_signup(req: SignupReq):
+    username = req.username.strip()
+    if len(username) < 3:
+        raise HTTPException(400, "username must be at least 3 characters")
+    if len(req.password) < MIN_PASSWORD_LEN:
+        raise HTTPException(400, f"password must be at least {MIN_PASSWORD_LEN} characters")
+    if db.get_user_by_username(username) is not None:
+        raise HTTPException(409, "username already taken")
+    row = db.create_user(username, hash_password(req.password))
+    token = create_access_token(row["id"], row["username"])
+    return {"token": token, "user": {"id": row["id"], "username": row["username"]}}
+
+
+@app.post("/auth/login")
+async def auth_login(req: LoginReq):
+    row = db.get_user_by_username(req.username.strip())
+    if row is None or not verify_password(req.password, row["password_hash"]):
+        raise HTTPException(401, "invalid username or password")
+    token = create_access_token(row["id"], row["username"])
+    return {"token": token, "user": {"id": row["id"], "username": row["username"]}}
+
+
+@app.post("/auth/logout")
+async def auth_logout():
+    # Stateless JWT — nothing to invalidate server-side. The client drops its
+    # token; this endpoint exists so the frontend has something to call.
+    return {"ok": True}
+
+
+@app.get("/auth/me")
+async def auth_me(user: dict = Depends(get_current_user)):
+    return user
+
+
 @app.get("/boards")
-async def list_boards():
+async def list_boards(user: dict = Depends(get_current_user)):
     return [b.as_legacy() for b in state.boards.values()]
 
 
@@ -608,17 +659,17 @@ async def list_boards():
 
 @app.get("/audit")
 async def get_audit(limit: int = 200, event_type: Optional[str] = None,
-                    board_id: Optional[str] = None):
+                    board_id: Optional[str] = None, user: dict = Depends(get_current_user)):
     return db.audit_tail(limit=limit, event_type=event_type, board_id=board_id)
 
 
 @app.get("/broker/state")
-async def broker_state():
+async def broker_state(user: dict = Depends(get_current_user)):
     return {"state": state.broker.state, "error": state.broker.error}
 
 
 @app.post("/broker/start")
-async def broker_start():
+async def broker_start(user: dict = Depends(get_current_user)):
     try:
         await state.broker.start()
     except Exception as e:
@@ -634,7 +685,7 @@ async def broker_start():
 
 
 @app.post("/broker/stop")
-async def broker_stop():
+async def broker_stop(user: dict = Depends(get_current_user)):
     await state.broker.stop()
     state.push({"type": "broker_state", "state": state.broker.state})
     return {"ok": True, "state": state.broker.state}
@@ -657,7 +708,7 @@ def _build_firmware_url(fname: str) -> str:
 
 
 @app.post("/firmware", response_model=FirmwareInfo)
-async def upload_firmware(file: UploadFile = File(...)):
+async def upload_firmware(file: UploadFile = File(...), user: dict = Depends(get_current_user)):
     raw = await file.read()
     if len(raw) < HEADER_SIZE:
         raise HTTPException(400, f"file too short ({len(raw)} bytes)")
@@ -704,7 +755,7 @@ async def upload_firmware(file: UploadFile = File(...)):
 
 
 @app.get("/firmware/list")
-async def firmware_list():
+async def firmware_list(user: dict = Depends(get_current_user)):
     return {
         "items": [f.model_dump() for f in state.firmware_library.values()],
         "active": state.active_firmware,
@@ -712,7 +763,7 @@ async def firmware_list():
 
 
 @app.post("/firmware/{filename}/activate")
-async def firmware_activate(filename: str):
+async def firmware_activate(filename: str, user: dict = Depends(get_current_user)):
     if filename not in state.firmware_library:
         raise HTTPException(404, "not found in library")
     state.active_firmware = filename
@@ -724,7 +775,7 @@ async def firmware_activate(filename: str):
 
 
 @app.delete("/firmware/{filename}")
-async def firmware_delete(filename: str):
+async def firmware_delete(filename: str, user: dict = Depends(get_current_user)):
     if filename not in state.firmware_library:
         raise HTTPException(404, "not found in library")
     state.firmware_library.pop(filename, None)
@@ -742,12 +793,17 @@ async def firmware_delete(filename: str):
 
 
 @app.get("/firmware/current")
-async def firmware_current():
+async def firmware_current(user: dict = Depends(get_current_user)):
     if state.active_firmware is None:
         return JSONResponse({"ok": False, "detail": "no firmware loaded"}, status_code=404)
     return state.firmware_library[state.active_firmware]
 
 
+# NOTE: deliberately NOT behind get_current_user — this is the board-facing
+# HTTP bulk-transfer download (a board fetches its .bin directly from `fw.url`,
+# built in _build_firmware_url). Boards have no JWT; they're a different kind
+# of client than the operator browser session, same as MQTT boards authenticate
+# via broker credentials instead of this API's tokens.
 @app.get("/firmware/{filename}")
 async def get_firmware(filename: str, request: Request):
     path = FW_DIR / filename
@@ -759,12 +815,12 @@ async def get_firmware(filename: str, request: Request):
 # ── Bulk transport (HTTP vs raw TCP) ─────────────────────────────────────
 
 @app.get("/transport/tcp/state")
-async def tcp_push_state():
+async def tcp_push_state(user: dict = Depends(get_current_user)):
     return {"state": state.tcp_push.state, "error": state.tcp_push.error, "port": state.tcp_push.port}
 
 
 @app.post("/transport/tcp/start")
-async def tcp_push_start():
+async def tcp_push_start(user: dict = Depends(get_current_user)):
     try:
         await state.tcp_push.start()
     except Exception as e:
@@ -774,14 +830,14 @@ async def tcp_push_start():
 
 
 @app.post("/transport/tcp/stop")
-async def tcp_push_stop():
+async def tcp_push_stop(user: dict = Depends(get_current_user)):
     await state.tcp_push.stop()
     state.push({"type": "tcp_push_state", "state": state.tcp_push.state})
     return {"ok": True, "state": state.tcp_push.state}
 
 
 @app.post("/transport/bulk")
-async def set_bulk_transport(req: SetBulkTransportReq):
+async def set_bulk_transport(req: SetBulkTransportReq, user: dict = Depends(get_current_user)):
     if req.mode not in ("http", "tcp"):
         raise HTTPException(400, "mode must be 'http' or 'tcp'")
     state.bulk_transport = req.mode
@@ -797,12 +853,12 @@ async def set_bulk_transport(req: SetBulkTransportReq):
 # ── Board link — USB / UART serial gateway (CAN uses /ws/bus below) ─────
 
 @app.get("/link/serial/ports")
-async def serial_ports():
+async def serial_ports(user: dict = Depends(get_current_user)):
     return {"ports": list_serial_ports()}
 
 
 @app.get("/link/serial/state")
-async def serial_state():
+async def serial_state(user: dict = Depends(get_current_user)):
     return {
         "state": state.serial_link.state,
         "error": state.serial_link.error,
@@ -813,7 +869,7 @@ async def serial_state():
 
 
 @app.post("/link/serial/connect")
-async def serial_connect(req: SerialConnectReq):
+async def serial_connect(req: SerialConnectReq, user: dict = Depends(get_current_user)):
     board_id = req.board_id or f"serial-{req.port}"
     try:
         state.serial_link.connect(req.port, req.baud)
@@ -827,7 +883,7 @@ async def serial_connect(req: SerialConnectReq):
 
 
 @app.post("/link/serial/disconnect")
-async def serial_disconnect():
+async def serial_disconnect(user: dict = Depends(get_current_user)):
     board_id = state.serial_link_board_id
     state.serial_link.disconnect()
     if board_id is not None:
@@ -841,7 +897,7 @@ async def serial_disconnect():
 # ── OTA control ─────────────────────────────────────────────────────────
 
 @app.post("/ota/start")
-async def ota_start(req: StartOtaReq):
+async def ota_start(req: StartOtaReq, user: dict = Depends(get_current_user)):
     target_filename = req.firmware_filename or state.active_firmware
     if target_filename is None or target_filename not in state.firmware_library:
         raise HTTPException(400, "load (or select) a firmware image first")
@@ -903,7 +959,7 @@ async def ota_start(req: StartOtaReq):
 
 
 @app.post("/ota/{session_id}/abort")
-async def ota_abort(session_id: str):
+async def ota_abort(session_id: str, user: dict = Depends(get_current_user)):
     s = state.sessions.get(session_id)
     if s is None:
         raise HTTPException(404, "session not found")
@@ -919,7 +975,7 @@ async def ota_abort(session_id: str):
 
 
 @app.get("/ota/sessions")
-async def list_sessions(board_id: Optional[str] = None, limit: int = 200):
+async def list_sessions(board_id: Optional[str] = None, limit: int = 200, user: dict = Depends(get_current_user)):
     """Returns the persisted OTA session history from SQLite, newest first.
     Live in-flight sessions are merged in so the UI sees consistent state."""
     rows = db.list_ota_sessions(board_id=board_id, limit=limit)
@@ -974,8 +1030,10 @@ def _frame_to_mqtt(frame_str: str) -> None:
 
 
 @app.websocket("/ws/bus")
-async def ws_bus(ws: WebSocket):
+async def ws_bus(ws: WebSocket, token: Optional[str] = Query(None)):
     await ws.accept()
+    if await get_current_user_ws(ws, token) is None:
+        return
     state.bus_ws_clients.add(ws)
     try:
         # Send a status banner so the frontend shows "Streaming..."
@@ -1004,8 +1062,10 @@ async def ws_bus(ws: WebSocket):
 # ── WebSocket ────────────────────────────────────────────────────────────
 
 @app.websocket("/ws/events")
-async def ws_events(ws: WebSocket):
+async def ws_events(ws: WebSocket, token: Optional[str] = Query(None)):
     await ws.accept()
+    if await get_current_user_ws(ws, token) is None:
+        return
     state.ws_clients.add(ws)
     # bootstrap snapshot
     try:

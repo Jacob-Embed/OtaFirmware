@@ -43,6 +43,11 @@ class Settings(BaseSettings):
     # ── Raw-TCP bulk transport (alternative to the HTTP firmware file server) ──
     tcp_push_port: int = 8102
 
+    # ── Auth — JWT signing secret. Dev default is fine on localhost (same
+    # posture as broker_allow_anonymous below); set HERMES_JWT_SECRET in prod.
+    jwt_secret: str = "dev-insecure-secret-change-me"
+    jwt_expires_days: int = 7
+
     # ── MQTT auth (used when not using mTLS) ──
     broker_username: Optional[str] = None
     broker_password: Optional[str] = None

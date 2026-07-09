@@ -13,6 +13,7 @@ const DEFAULT_API_BASE = "http://127.0.0.1:8100";
 const DEFAULT_WS = "ws://127.0.0.1:8100/ws/events";
 
 const LS_KEY = "hermes.config.v1";
+const AUTH_LS_KEY = "hermes.auth.v1";
 
 export type BrokerState = "stopped" | "starting" | "running" | "error";
 export type BulkTransport = "http" | "tcp";
@@ -80,6 +81,11 @@ export interface SerialLinkState {
   board_id: string | null;
 }
 
+export interface AuthUser {
+  id: number;
+  username: string;
+}
+
 interface HermesConfig {
   apiBase: string;
   wsUrl: string;
@@ -88,6 +94,14 @@ interface HermesConfig {
 interface HermesContextValue {
   config: HermesConfig;
   setConfig: (c: HermesConfig) => void;
+
+  // Auth
+  token: string | null;
+  user: AuthUser | null;
+  login: (username: string, password: string) => Promise<void>;
+  signup: (username: string, password: string) => Promise<void>;
+  logout: () => Promise<void>;
+
   connected: boolean;
   brokerState: BrokerState;
   boards: Board[];
@@ -139,8 +153,22 @@ function loadConfig(): HermesConfig {
   return { apiBase: DEFAULT_API_BASE, wsUrl: DEFAULT_WS };
 }
 
+function loadAuth(): { token: string | null; user: AuthUser | null } {
+  try {
+    const raw = localStorage.getItem(AUTH_LS_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (parsed?.token && parsed?.user) return parsed;
+    }
+  } catch {
+    /* ignore */
+  }
+  return { token: null, user: null };
+}
+
 export function HermesProvider({ children }: { children: ReactNode }) {
   const [config, setConfigState] = useState<HermesConfig>(loadConfig);
+  const [{ token, user }, setAuthState] = useState<{ token: string | null; user: AuthUser | null }>(loadAuth);
   const [connected, setConnected] = useState(false);
   const [brokerState, setBrokerState] = useState<BrokerState>("stopped");
   const [boards, setBoards] = useState<Board[]>([]);
@@ -166,6 +194,16 @@ export function HermesProvider({ children }: { children: ReactNode }) {
     localStorage.setItem(LS_KEY, JSON.stringify(c));
   }, []);
 
+  const clearAuth = useCallback(() => {
+    setAuthState({ token: null, user: null });
+    localStorage.removeItem(AUTH_LS_KEY);
+  }, []);
+
+  const persistAuth = useCallback((t: string, u: AuthUser) => {
+    setAuthState({ token: t, user: u });
+    localStorage.setItem(AUTH_LS_KEY, JSON.stringify({ token: t, user: u }));
+  }, []);
+
   // ── REST helpers ─────────────────────────────────────────────────
   const api = useCallback(
     async (path: string, init?: RequestInit) => {
@@ -175,10 +213,12 @@ export function HermesProvider({ children }: { children: ReactNode }) {
           ...(init?.body && !(init.body instanceof FormData)
             ? { "Content-Type": "application/json" }
             : {}),
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
           ...(init?.headers || {}),
         },
       });
       if (!res.ok) {
+        if (res.status === 401) clearAuth();
         const text = await res.text().catch(() => res.statusText);
         throw new Error(`${res.status} ${text}`);
       }
@@ -187,8 +227,27 @@ export function HermesProvider({ children }: { children: ReactNode }) {
       }
       return null;
     },
-    [config.apiBase],
+    [config.apiBase, token, clearAuth],
   );
+
+  const login = useCallback(async (username: string, password: string) => {
+    const res = await api("/auth/login", { method: "POST", body: JSON.stringify({ username, password }) });
+    persistAuth(res.token, res.user);
+  }, [api, persistAuth]);
+
+  const signup = useCallback(async (username: string, password: string) => {
+    const res = await api("/auth/signup", { method: "POST", body: JSON.stringify({ username, password }) });
+    persistAuth(res.token, res.user);
+  }, [api, persistAuth]);
+
+  const logout = useCallback(async () => {
+    try {
+      await api("/auth/logout", { method: "POST" });
+    } catch {
+      /* token may already be invalid/expired — clear locally regardless */
+    }
+    clearAuth();
+  }, [api, clearAuth]);
 
   const refreshBoards = useCallback(async () => {
     const data = await api("/boards");
@@ -275,12 +334,18 @@ export function HermesProvider({ children }: { children: ReactNode }) {
 
   // ── WebSocket — event stream ─────────────────────────────────────
   useEffect(() => {
+    if (!token) {
+      wsRef.current?.close();
+      wsRef.current = null;
+      setConnected(false);
+      return;
+    }
     let cancelled = false;
 
     const connect = () => {
       if (cancelled) return;
       try {
-        const ws = new WebSocket(config.wsUrl);
+        const ws = new WebSocket(`${config.wsUrl}?token=${encodeURIComponent(token)}`);
         wsRef.current = ws;
 
         ws.onopen = () => {
@@ -366,7 +431,7 @@ export function HermesProvider({ children }: { children: ReactNode }) {
       if (reconnectRef.current !== null) window.clearTimeout(reconnectRef.current);
       wsRef.current?.close();
     };
-  }, [config.wsUrl, config.apiBase, refreshBoards, refreshSerialPorts]);
+  }, [config.wsUrl, config.apiBase, token, refreshBoards, refreshSerialPorts]);
 
   // Poll the TCP push server + serial link REST state occasionally — the WS
   // events cover changes, but a fresh page load needs an initial snapshot too.
@@ -385,6 +450,11 @@ export function HermesProvider({ children }: { children: ReactNode }) {
     () => ({
       config,
       setConfig,
+      token,
+      user,
+      login,
+      signup,
+      logout,
       connected,
       brokerState,
       boards,
@@ -413,7 +483,7 @@ export function HermesProvider({ children }: { children: ReactNode }) {
       stopBroker,
     }),
     [
-      config, setConfig, connected, brokerState, boards, sessions, events,
+      config, setConfig, token, user, login, signup, logout, connected, brokerState, boards, sessions, events,
       firmwareLibrary, activeFirmwareName, activeFirmware, uploadFirmware, activateFirmware, deleteFirmware,
       bulkTransport, setBulkTransport, tcpPushState, startTcpPush, stopTcpPush,
       serialPorts, refreshSerialPorts, serialLinkState, connectSerial, disconnectSerial,
