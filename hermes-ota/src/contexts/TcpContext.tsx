@@ -15,6 +15,8 @@ export interface ActiveEndpoint {
   protocol: string;
   comPort?: string;
   baudRate?: number;
+  canInterface?: string;   // "canalystii" | "serial" — which real USB-CAN adapter kind
+  channel?: number;        // canalystii channel index (0 = CAN1, 1 = CAN2)
 }
 
 interface TcpContextType {
@@ -26,7 +28,7 @@ interface TcpContextType {
   txCount: number;
   rxFps: number;
   txFps: number;
-  connect: (ip: string, port: string, protocol: string, comPort?: string, baudRate?: number) => void;
+  connect: (ip: string, port: string, protocol: string, comPort?: string, baudRate?: number, canInterface?: string, channel?: number) => void;
   sendMessage: (msg: string | Uint8Array, displayAs?: string) => Promise<void>;
   disconnect: () => void;
   clearFeed: () => void;
@@ -92,12 +94,12 @@ export const TcpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     try { window.localStorage.removeItem(ENDPOINT_STORAGE_KEY); } catch {}
   };
 
-  const connect = (ip: string, port: string, protocol: string, comPort?: string, baudRate?: number) => {
+  const connect = (ip: string, port: string, protocol: string, comPort?: string, baudRate?: number, canInterface?: string, channel?: number) => {
     if (wsRef.current) {
       wsRef.current.close();
       wsRef.current = null;
     }
-    const endpoint: ActiveEndpoint = { ip, port, protocol, comPort, baudRate };
+    const endpoint: ActiveEndpoint = { ip, port, protocol, comPort, baudRate, canInterface, channel };
     setActiveEndpoint(endpoint);
     try {
       window.localStorage.setItem(ENDPOINT_STORAGE_KEY, JSON.stringify(endpoint));
@@ -168,15 +170,19 @@ export const TcpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       };
 
       ws.onopen = () => {
-        // Hermes bus bridge config — broker is local to the backend, so we
-        // just announce the protocol we are speaking. The bridge attaches to
-        // its embedded broker on localhost:1883 on the backend side.
-        const cfg = {
-          interface: "mqtt",
-          broker_host: ip || "localhost",
-          broker_port: parseInt(port, 10) || 1883,
-        };
-        console.log("[MQTT WS] open — sending config", cfg);
+        // Hermes bus bridge config. For MQTT the backend just attaches to its
+        // own embedded broker; for a real USB-CAN adapter the backend opens
+        // that hardware directly for the lifetime of this WS connection.
+        const cfg = isSerial
+          ? canInterface === "canalystii"
+            ? { interface: "canalystii", channel: channel ?? 0, bitrate: baudRate || 500000 }
+            : { interface: "serial", com_port: comPort, baud_rate: baudRate || 115200 }
+          : {
+              interface: "mqtt",
+              broker_host: ip || "localhost",
+              broker_port: parseInt(port, 10) || 1883,
+            };
+        console.log("[WS] open — sending config", cfg);
         ws.send(JSON.stringify(cfg));
       };
       ws.onerror = (e) => console.error("[WS] error", e);
@@ -260,7 +266,7 @@ export const TcpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const saved = readStoredEndpoint();
     if (saved) {
       hasAutoReconnected.current = true;
-      connect(saved.ip, saved.port, saved.protocol, saved.comPort, saved.baudRate);
+      connect(saved.ip, saved.port, saved.protocol, saved.comPort, saved.baudRate, saved.canInterface, saved.channel);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);

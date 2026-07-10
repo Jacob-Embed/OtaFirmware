@@ -8,6 +8,7 @@ import { Badge } from "@/components/ui/badge";
 import { Plug, Unplug, Loader2, Usb, RefreshCw, AlertTriangle, ArrowUpCircle, ArrowDownCircle, Power, PowerOff } from "lucide-react";
 import { toast } from "sonner";
 import { useTcpStream } from "@/hooks/useTcpStream";
+import { useHermes } from "@/contexts/HermesContext";
 
 interface DetectedDevice {
   type: string;
@@ -24,6 +25,7 @@ interface DetectedDevice {
 
 export default function Connect() {
   const { status, connect, isTauri, disconnect, activeEndpoint, rxCount, txCount, rxFps, txFps } = useTcpStream();
+  const { config, token } = useHermes();
   const fps = rxFps + txFps;
 
   const [protocol, setProtocol] = useState(activeEndpoint?.protocol ?? "mqtt");
@@ -47,6 +49,7 @@ export default function Connect() {
       setProtocol(activeEndpoint.protocol);
       if (activeEndpoint.comPort) setComPort(activeEndpoint.comPort);
       if (activeEndpoint.baudRate) setBaudRate(activeEndpoint.baudRate);
+      if (activeEndpoint.channel !== undefined) setCanChannel(activeEndpoint.channel);
     }
   }, [activeEndpoint]);
 
@@ -59,7 +62,9 @@ export default function Connect() {
   const scanDevices = async () => {
     setScanning(true);
     try {
-      const res = await fetch("http://localhost:8000/serial/detect");
+      const res = await fetch(`${config.apiBase}/serial/detect`, {
+        headers: token ? { Authorization: `Bearer ${token}` } : {},
+      });
       const data = await res.json();
       if (data.devices) {
         setDevices(data.devices);
@@ -86,9 +91,9 @@ export default function Connect() {
     setLoading(true);
     if (protocol === "usb-can") {
       if (selectedDevice?.interface === "canalystii") {
-        connect("", "", protocol, `CAN${canChannel + 1}`, baudRate);
+        connect("", "", protocol, undefined, baudRate, "canalystii", canChannel);
       } else if (selectedDevice?.interface === "serial") {
-        connect("", "", protocol, selectedDevice.port, baudRate);
+        connect("", "", protocol, selectedDevice.port, baudRate, "serial");
       }
     } else {
       connect(ip, port, protocol);
@@ -125,6 +130,7 @@ export default function Connect() {
               <SelectTrigger className="h-9"><SelectValue /></SelectTrigger>
               <SelectContent>
                 <SelectItem value="mqtt">MQTT (Ethernet — Hermes)</SelectItem>
+                <SelectItem value="usb-can">USB-CAN Adapter</SelectItem>
               </SelectContent>
             </Select>
           </div>

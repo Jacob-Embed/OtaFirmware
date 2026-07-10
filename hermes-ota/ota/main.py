@@ -42,6 +42,7 @@ from .proto import hermes_pb2 as pb
 from google.protobuf.message import DecodeError
 from .tcp_push import TcpPushServer
 from .serial_link import SerialLink, MSG_ANNOUNCE, MSG_OTA_STATUS, MSG_OTA_CMD, list_ports as list_serial_ports
+from . import usb_can
 
 # ── Configuration ────────────────────────────────────────────────────────
 
@@ -994,6 +995,20 @@ async def serial_ports(user: dict = Depends(get_current_user)):
     return {"ports": list_serial_ports()}
 
 
+# ── Legacy CAN bus bridge (Connect.tsx) — real USB-CAN adapters ─────────
+# Separate physical layer from the Hermes fleet/OTA link above: this is for
+# putting an actual USB-CAN adapter "on bus" and watching/sending raw frames.
+
+@app.get("/serial/detect")
+async def serial_detect(user: dict = Depends(get_current_user)):
+    return {
+        "devices": usb_can.detect_devices(),
+        "has_python_can": usb_can.has_python_can(),
+        "has_serial": usb_can.has_pyserial(),
+        "has_usb": True,
+    }
+
+
 @app.get("/link/serial/state")
 async def serial_state(user: dict = Depends(get_current_user)):
     return {
@@ -1184,6 +1199,115 @@ def _frame_to_mqtt(frame_str: str) -> None:
         state.mqtt_client.publish(f"hermes/{board_id}/can/tx", payload_bytes, qos=0)
 
 
+async def _run_hardware_can_bridge(ws: WebSocket, iface: str, cfg: dict) -> None:
+    """Bridges a real USB-CAN adapter — Waveshare CANalyst-II via python-can, or
+    a generic serial/slcan adapter via pyserial — to this WebSocket, using the
+    same 'ID#DATA' hex-frame wire format the MQTT bridge already speaks, so
+    TcpContext.tsx needs no changes to how it renders or sends frames.
+    Blocking adapter calls run in a thread executor so they never stall the
+    event loop; this session owns the adapter exclusively until disconnect."""
+    loop = asyncio.get_running_loop()
+    bus = None
+    ser = None
+
+    if iface == "canalystii":
+        channel = int(cfg.get("channel", 0))
+        bitrate = int(cfg.get("bitrate", 500000))
+        await ws.send_json({"status": f"Opening USB-CAN-B CAN{channel + 1} at {bitrate} bps..."})
+        try:
+            import can
+            bus = can.Bus(interface="canalystii", channel=channel, bitrate=bitrate)
+        except Exception as e:
+            await ws.send_json({"error": f"Failed to open USB-CAN-B: {e}"})
+            return
+        await ws.send_json({"status": "SERIAL_CONNECTED", "message": f"USB-CAN-B CAN{channel + 1} @ {bitrate} bps"})
+    else:
+        com_port = cfg.get("com_port", "")
+        baud_rate = int(cfg.get("baud_rate", 115200))
+        if not com_port:
+            await ws.send_json({"error": "No COM port specified"})
+            return
+        await ws.send_json({"status": f"Opening {com_port} at {baud_rate} baud..."})
+        try:
+            import serial
+            ser = serial.Serial(port=com_port, baudrate=baud_rate, timeout=0.1, write_timeout=1)
+        except Exception as e:
+            await ws.send_json({"error": f"Failed to open {com_port}: {e}"})
+            return
+        await ws.send_json({"status": "SERIAL_CONNECTED", "message": f"Serial CAN link on {com_port}"})
+
+    bridge_open = True
+
+    async def bus_to_ws() -> None:
+        nonlocal bridge_open
+        try:
+            while bridge_open:
+                if bus is not None:
+                    msg = await loop.run_in_executor(None, lambda: bus.recv(timeout=0.1))
+                    if msg is None:
+                        continue
+                    frame_text = f"{msg.arbitration_id:03X}#{msg.data.hex().upper()}"
+                else:
+                    chunk = await loop.run_in_executor(None, lambda: ser.read(ser.in_waiting or 1))
+                    if not chunk:
+                        continue
+                    frame_text = chunk.decode("utf-8", errors="replace").strip()
+                    if "#" not in frame_text:
+                        continue
+                await ws.send_json({
+                    "message": (frame_text + "\n").encode("utf-8").hex(),
+                    "format": "hex",
+                    "timestamp": _iso_now(),
+                })
+        except Exception:
+            log.exception("usb-can bus_to_ws error")
+        finally:
+            bridge_open = False
+
+    async def ws_to_bus() -> None:
+        nonlocal bridge_open
+        try:
+            while bridge_open:
+                data = await ws.receive_text()
+                for line in data.splitlines():
+                    line = line.strip()
+                    if not line or "#" not in line:
+                        continue
+                    id_part, data_part = line.split("#", 1)
+                    hex_data = "".join(c for c in data_part.strip() if c in "0123456789abcdefABCDEF")
+                    try:
+                        can_id = int(id_part.strip(), 16)
+                        payload = bytes.fromhex(hex_data)
+                    except ValueError:
+                        continue
+                    if bus is not None:
+                        import can
+                        msg = can.Message(arbitration_id=can_id, data=payload, is_extended_id=False)
+                        await loop.run_in_executor(None, lambda m=msg: bus.send(m))
+                    elif ser is not None:
+                        await loop.run_in_executor(None, lambda l=line: ser.write((l + "\n").encode()))
+        except WebSocketDisconnect:
+            pass
+        except Exception:
+            log.exception("usb-can ws_to_bus error")
+        finally:
+            bridge_open = False
+
+    try:
+        await asyncio.gather(bus_to_ws(), ws_to_bus())
+    finally:
+        if bus is not None:
+            try:
+                bus.shutdown()
+            except Exception:
+                pass
+        if ser is not None:
+            try:
+                ser.close()
+            except Exception:
+                pass
+
+
 @app.websocket("/ws/bus")
 async def ws_bus(ws: WebSocket, token: Optional[str] = Query(None)):
     await ws.accept()
@@ -1193,14 +1317,34 @@ async def ws_bus(ws: WebSocket, token: Optional[str] = Query(None)):
     try:
         # Send a status banner so the frontend shows "Streaming..."
         await ws.send_json({"status": f"Streaming (MQTT bridge — {len(state.boards)} boards)"})
+
+        # First message is always the connection config from TcpContext.
+        first = await ws.receive_text()
+        cfg: dict = {}
+        if first.startswith("{"):
+            try:
+                cfg = json.loads(first)
+            except Exception:
+                cfg = {}
+            log.info("bus bridge config: %s", first[:120])
+
+        iface = cfg.get("interface", "mqtt")
+        if iface in ("canalystii", "serial"):
+            await _run_hardware_can_bridge(ws, iface, cfg)
+            return
+
+        # MQTT bridge — unchanged behaviour. If the first message wasn't a
+        # config for some reason, treat it as a frame line (matches old code).
+        if not first.startswith("{"):
+            for line in first.splitlines():
+                line = line.strip()
+                if line:
+                    _frame_to_mqtt(line)
         while True:
             data = await ws.receive_text()
-            # First message is the JSON config from TcpContext — ignore it
-            # other than to log; subsequent messages are CAN frame strings.
             if data.startswith("{"):
                 log.info("bus bridge config: %s", data[:120])
                 continue
-            # Multiple frames may be coalesced — split on newline.
             for line in data.splitlines():
                 line = line.strip()
                 if not line:
