@@ -133,6 +133,7 @@ interface HermesContextValue {
 
   // Fleet / OTA
   refreshBoards: () => Promise<void>;
+  removeBoard: (boardId: string) => Promise<void>;
   startOta: (boardIds: string[], firmwareFilename?: string) => Promise<{ sessions: OtaSession[] }>;
   abortOta: (sessionId: string) => Promise<void>;
   startBroker: () => Promise<void>;
@@ -253,6 +254,11 @@ export function HermesProvider({ children }: { children: ReactNode }) {
   const refreshBoards = useCallback(async () => {
     const data = await api("/boards");
     setBoards(data ?? []);
+  }, [api]);
+
+  const removeBoard = useCallback(async (boardId: string) => {
+    await api(`/boards/${encodeURIComponent(boardId)}`, { method: "DELETE" });
+    setBoards((prev) => prev.filter((b) => b.board_id !== boardId));
   }, [api]);
 
   const uploadFirmware = useCallback(
@@ -385,6 +391,9 @@ export function HermesProvider({ children }: { children: ReactNode }) {
                   return copy;
                 });
                 break;
+              case "board_removed":
+                setBoards((prev) => prev.filter((b) => b.board_id !== msg.board_id));
+                break;
               case "session":
                 setSessions((prev) => {
                   const idx = prev.findIndex((s) => s.session_id === msg.session.session_id);
@@ -487,6 +496,7 @@ export function HermesProvider({ children }: { children: ReactNode }) {
       connectSerial,
       disconnectSerial,
       refreshBoards,
+      removeBoard,
       startOta,
       abortOta,
       startBroker,
@@ -497,7 +507,7 @@ export function HermesProvider({ children }: { children: ReactNode }) {
       firmwareLibrary, activeFirmwareName, activeFirmware, uploadFirmware, activateFirmware, overrideFirmwareVersion, deleteFirmware,
       bulkTransport, setBulkTransport, tcpPushState, startTcpPush, stopTcpPush,
       serialPorts, refreshSerialPorts, serialLinkState, connectSerial, disconnectSerial,
-      refreshBoards, startOta, abortOta, startBroker, stopBroker,
+      refreshBoards, removeBoard, startOta, abortOta, startBroker, stopBroker,
     ],
   );
 

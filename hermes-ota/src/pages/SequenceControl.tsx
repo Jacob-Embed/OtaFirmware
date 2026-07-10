@@ -20,6 +20,7 @@ import { Progress } from "@/components/ui/progress";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { toast } from "sonner";
 import { useTcpStream } from "@/hooks/useTcpStream";
+import { formatEndpoint } from "@/contexts/TcpContext";
 
 /**
  * Sequence Control Screen
@@ -154,11 +155,7 @@ export default function SequenceControl() {
         tcpStatus.includes("ACTIVE")),
     [tcpStatus, activeEndpoint],
   );
-  const endpointLabel = activeEndpoint
-    ? activeEndpoint.protocol === "usb-can"
-      ? `USB:${activeEndpoint.comPort}`
-      : `${activeEndpoint.ip}:${activeEndpoint.port}`
-    : "";
+  const endpointLabel = formatEndpoint(activeEndpoint);
 
   // ── Fleet (NodeID list) ──────────────────────────────────────────────
   // The fleet is the *union* of:
@@ -179,7 +176,7 @@ export default function SequenceControl() {
   // ── Per-board, per-channel state derived from EVENT frames ──────────
   const [boards, setBoards] = useState<Map<number, BoardState>>(new Map());
   const [events, setEvents] = useState<SeqEvent[]>([]);
-  const seenFeedIdxRef = useRef(-1);
+  const lastProcessedTsRef = useRef(0);
 
   // ── Auto-discovery: NodeIDs we've heard ANY frame from on 0x180+N or 0x280+N.
   // Per SRS UI-F-09 a board is ONLINE on first receipt of 0x280+N. We harvest
@@ -229,21 +226,28 @@ export default function SequenceControl() {
   }, [fleetIds, selectedNode]);
 
   // ── Parse incoming RX frames for 0x180+N events ─────────────────────
+  //
+  // NOTE: TcpContext caps `feed` at 100 entries via `[...prev.slice(-99), rx]`
+  // — a FIFO shift, not append-only growth. Tracking "already processed" by
+  // array INDEX breaks the instant the buffer fills: index 99 stays "already
+  // seen" forever even though the array keeps shifting new frames into that
+  // slot, silently freezing discovery/liveness (a board goes "offline" even
+  // while still transmitting, once ~100 frames have passed). Track by frame
+  // TIMESTAMP instead — a property of the frame's content, unaffected by the
+  // array reshuffling underneath it.
   useEffect(() => {
     if (feed.length === 0) return;
-    if (seenFeedIdxRef.current >= feed.length - 1) {
-      // The TcpContext may rebuild the feed array — reset if it shrank.
-      if (seenFeedIdxRef.current > feed.length - 1) seenFeedIdxRef.current = -1;
-      else return;
-    }
 
     const newEvents: SeqEvent[] = [];
     const stateUpdates: { nid: number; ch: number; reg: number; value: number }[] = [];
     const seenNodes: Map<number, number> = new Map(); // nodeId → ts (ms epoch)
+    let maxTs = lastProcessedTsRef.current;
 
-    for (let i = Math.max(0, seenFeedIdxRef.current + 1); i < feed.length; i++) {
-      const f = feed[i];
+    for (const f of feed) {
       if (f.type !== "rx") continue;
+      const frameTs = new Date(f.timestamp).getTime() || 0;
+      if (frameTs <= lastProcessedTsRef.current) continue;
+      if (frameTs > maxTs) maxTs = frameTs;
 
       // Decode hex-encoded UTF-8 "CANID#DATA\n" — same shape used everywhere
       // else in the dashboard (see BoardContext RX parser).
@@ -311,7 +315,7 @@ export default function SequenceControl() {
         }
       }
     }
-    seenFeedIdxRef.current = feed.length - 1;
+    lastProcessedTsRef.current = maxTs;
 
     // ── Commit discovery + last-seen ────────────────────────────────────
     if (seenNodes.size > 0) {

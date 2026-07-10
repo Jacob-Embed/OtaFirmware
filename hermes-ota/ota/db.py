@@ -236,6 +236,11 @@ def list_boards() -> List[Dict[str, Any]]:
     return _q("SELECT * FROM boards ORDER BY board_id")
 
 
+def delete_board(board_id: str) -> None:
+    _exec("DELETE FROM boards WHERE board_id=%s", (board_id,))
+    audit("BOARD_REMOVED", "pruned or manually deleted", board_id=board_id)
+
+
 # ── board_config ────────────────────────────────────────────────────────
 
 def ensure_board_config(board_id: str) -> Dict[str, Any]:

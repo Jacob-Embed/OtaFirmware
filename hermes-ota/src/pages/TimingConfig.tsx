@@ -32,6 +32,7 @@ import {
 } from "@/components/ui/select";
 import { toast } from "sonner";
 import { useTcpStream } from "@/hooks/useTcpStream";
+import { formatEndpoint } from "@/contexts/TcpContext";
 
 /**
  * Timing Configuration Screen
@@ -171,11 +172,7 @@ export default function TimingConfig() {
         tcpStatus.includes("ACTIVE")),
     [tcpStatus, activeEndpoint],
   );
-  const endpointLabel = activeEndpoint
-    ? activeEndpoint.protocol === "usb-can"
-      ? `USB:${activeEndpoint.comPort}`
-      : `${activeEndpoint.ip}:${activeEndpoint.port}`
-    : "";
+  const endpointLabel = formatEndpoint(activeEndpoint);
 
   // ── Register state, keyed by `${nid}/${ch}/${reg}` ──────────────────
   const [regs, setRegs] = useState<Map<RegKey, RegState>>(new Map());
@@ -242,21 +239,28 @@ export default function TimingConfig() {
   const [bulkResults,  setBulkResults]    = useState<BulkResult[]>([]);
 
   // ── RX frame parser ────────────────────────────────────────────────
-  const seenFeedIdxRef = useRef(-1);
+  //
+  // NOTE: TcpContext caps `feed` at 100 entries via `[...prev.slice(-99), rx]`
+  // — a FIFO shift, not append-only growth. Tracking "already processed" by
+  // array INDEX breaks the instant the buffer fills: index 99 stays "already
+  // seen" forever even though the array keeps shifting new frames into that
+  // slot, silently freezing discovery/liveness. Track by frame TIMESTAMP
+  // instead — a property of the frame's content, unaffected by the array
+  // reshuffling underneath it.
+  const lastProcessedTsRef = useRef(0);
   useEffect(() => {
     if (feed.length === 0) return;
-    if (seenFeedIdxRef.current >= feed.length - 1) {
-      if (seenFeedIdxRef.current > feed.length - 1) seenFeedIdxRef.current = -1;
-      else return;
-    }
 
     const seenNodes = new Map<number, number>();
     const regUpdates: { nid: number; ch: number; reg: number; value: number }[] = [];
     const seqStateUpdates: { nid: number; ch: number; reg: number; value: number }[] = [];
+    let maxTs = lastProcessedTsRef.current;
 
-    for (let i = Math.max(0, seenFeedIdxRef.current + 1); i < feed.length; i++) {
-      const f = feed[i];
+    for (const f of feed) {
       if (f.type !== "rx") continue;
+      const frameTs = new Date(f.timestamp).getTime() || 0;
+      if (frameTs <= lastProcessedTsRef.current) continue;
+      if (frameTs > maxTs) maxTs = frameTs;
 
       let text = f.message;
       if (f.raw) {
@@ -309,7 +313,7 @@ export default function TimingConfig() {
         }
       }
     }
-    seenFeedIdxRef.current = feed.length - 1;
+    lastProcessedTsRef.current = maxTs;
 
     if (seenNodes.size > 0) {
       setDiscoveredIds((prev) => {

@@ -13,6 +13,8 @@ import {
   UploadCloud,
   ListChecks,
   Timer,
+  ScanLine,
+  Cpu,
 } from "lucide-react";
 import { NavLink } from "@/components/NavLink";
 import { useLocation } from "react-router-dom";
@@ -31,6 +33,7 @@ import {
 } from "@/components/ui/sidebar";
 import { useTcpStream } from "@/hooks/useTcpStream";
 import { useHermes } from "@/contexts/HermesContext";
+import { formatEndpoint } from "@/contexts/TcpContext";
 
 const mainItems = [
   { title: "Dashboard", url: "/", icon: LayoutDashboard },
@@ -42,6 +45,7 @@ const controlItems = [
   { title: "Timing", url: "/timing", icon: Timer },
   { title: "Board Control", url: "/board-control", icon: ToggleLeft },
   { title: "Board Configuration", url: "/board-config", icon: SlidersHorizontal },
+  { title: "Provisioning", url: "/provisioning", icon: ScanLine },
   { title: "Send Data", url: "/send-data", icon: Send },
 ];
 
@@ -52,6 +56,7 @@ const monitorItems = [
 
 const firmwareItems = [
   { title: "OTA", url: "/ota", icon: UploadCloud },
+  { title: "CAN OTA", url: "/can-ota", icon: Cpu },
 ];
 
 export function AppSidebar() {
@@ -142,7 +147,7 @@ export function AppSidebar() {
             <div className="flex items-center gap-2 text-[10px] pt-1 border-t border-border/10">
               {isUsbCan ? <Usb className="h-3 w-3 text-amber-400" /> : <Activity className="h-3 w-3 text-amber-400" />}
               <span className="text-amber-400 font-mono truncate">
-                bus: {isUsbCan ? activeEndpoint?.comPort : `${activeEndpoint?.ip}:${activeEndpoint?.port}`}
+                bus: {formatEndpoint(activeEndpoint)}
               </span>
             </div>
           )}

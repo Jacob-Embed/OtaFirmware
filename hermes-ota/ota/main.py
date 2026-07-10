@@ -34,6 +34,10 @@ from .broker import BrokerManager
 from .config import get_settings
 from .image import (
     HEADER_SIZE,
+    MAGIC,
+    build_image,
+    elf_to_flat_binary,
+    is_elf,
     override_version,
     split_image,
     validate_payload,
@@ -55,6 +59,7 @@ ROOT = Path(__file__).resolve().parent
 FW_DIR = Path(_SETTINGS.firmware_dir)
 FW_DIR.mkdir(parents=True, exist_ok=True)
 ONLINE_WINDOW_S = _SETTINGS.online_window_s
+STALE_BOARD_PRUNE_S = _SETTINGS.stale_board_prune_s
 
 logging.basicConfig(
     level=logging.INFO,
@@ -203,11 +208,22 @@ class AppState:
 
     def online_check_tick(self) -> None:
         now = time.time()
+        stale_ids: List[str] = []
         for b in self.boards.values():
             new_online = (now - b.last_seen) <= ONLINE_WINDOW_S
             if new_online != b.online:
                 b.online = new_online
                 asyncio.create_task(self._broadcast({"type": "board_update", "board": b.model_dump()}))
+            if now - b.last_seen > STALE_BOARD_PRUNE_S:
+                stale_ids.append(b.board_id)
+        # Boards that have been offline for a very long time (default 24h) are
+        # dropped entirely rather than lingering forever — there was no TTL/
+        # prune mechanism before this, so a one-off test/phantom board would
+        # otherwise sit in the fleet list permanently.
+        for board_id in stale_ids:
+            del self.boards[board_id]
+            db.delete_board(board_id)
+            asyncio.create_task(self._broadcast({"type": "board_removed", "board_id": board_id}))
 
     async def _broadcast(self, msg: dict) -> None:
         dead: List[WebSocket] = []
@@ -661,6 +677,16 @@ async def list_boards(user: dict = Depends(get_current_user)):
     return [b.as_legacy() for b in state.boards.values()]
 
 
+@app.delete("/boards/{board_id}")
+async def remove_board(board_id: str, user: dict = Depends(get_current_user)):
+    if board_id not in state.boards:
+        raise HTTPException(404, "board not found")
+    del state.boards[board_id]
+    db.delete_board(board_id)
+    state.push({"type": "board_removed", "board_id": board_id})
+    return {"ok": True}
+
+
 # ── Persisted config (SQLite via ota.db). Replaces the in-memory stubs.
 
 def _config_dict(board_id: str) -> dict:
@@ -824,6 +850,23 @@ async def upload_firmware(file: UploadFile = File(...), user: dict = Depends(get
     if len(raw) < HEADER_SIZE:
         raise HTTPException(400, f"file too short ({len(raw)} bytes)")
 
+    fname = file.filename or "firmware.bin"
+
+    # Accept a raw .elf or a raw flat .bin directly, not just an already
+    # signed/wrapped Hermes image — auto-extract (ELF PT_LOAD segments) and
+    # wrap it as an UNSIGNED image so operators don't have to run
+    # `ota/sign_image.py` by hand just to try a file out. This does NOT
+    # bypass the signed-firmware policy below: an auto-wrapped image is
+    # unsigned, so it's refused there exactly like any other unsigned
+    # upload when require_signed_firmware is on.
+    if raw[:4] != MAGIC:
+        try:
+            payload_in = elf_to_flat_binary(raw) if is_elf(raw) else raw
+            raw = build_image(payload=payload_in, hw_type=1, fw_version="0.0.0")
+            fname = f"{Path(fname).stem}.bin"
+        except Exception as e:
+            raise HTTPException(400, f"could not process firmware file: {e}")
+
     try:
         header, payload, _sig = split_image(raw)
     except Exception as e:
@@ -840,7 +883,6 @@ async def upload_firmware(file: UploadFile = File(...), user: dict = Depends(get
             "unsigned firmware refused by policy (HERMES_REQUIRE_SIGNED_FIRMWARE=true). "
             "Sign with: python -m ota.sign_image --out <file>")
 
-    fname = file.filename or "firmware.bin"
     out_path = FW_DIR / fname
     out_path.write_bytes(raw)
 

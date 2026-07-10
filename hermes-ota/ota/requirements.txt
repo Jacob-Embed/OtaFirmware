@@ -13,6 +13,9 @@ pyserial>=3.5
 bcrypt>=4.0.0
 PyJWT>=2.8.0
 
+# ELF -> flat binary extraction for ota/sign_image.py (--payload accepting .elf)
+pyelftools>=0.31
+
 # Real USB-CAN adapter bridge (Connect.tsx "USB-CAN Adapter" protocol) — Waveshare
 # USB-CAN-B (CANalyst-II) detection/bus access. Needs a libusb backend installed
 # for the pyusb device scan to find the adapter (Windows: pip install libusb).

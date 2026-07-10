@@ -23,6 +23,7 @@ The detached signature covers `header[0..63] || payload[0..image_size-1]`.
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import struct
 import time
@@ -34,8 +35,10 @@ from typing import Optional
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, utils as ec_utils
+from elftools.elf.elffile import ELFFile
 
 MAGIC = b"HRMS"
+ELF_MAGIC = b"\x7fELF"
 HEADER_SIZE = 64
 SIGNATURE_SIZE = 64
 HEADER_VERSION = 1
@@ -130,6 +133,33 @@ def unpack_header(data: bytes) -> FirmwareHeader:
     if h.header_version != HEADER_VERSION:
         raise ValueError(f"unsupported header version: {h.header_version}")
     return h
+
+
+# ── ELF extraction ───────────────────────────────────────────────────────
+
+def is_elf(data: bytes) -> bool:
+    return data[:4] == ELF_MAGIC
+
+
+def elf_to_flat_binary(data: bytes) -> bytes:
+    """Extract the loadable (PT_LOAD) segments of an ELF file into a single
+    flat binary, equivalent to `objcopy -O binary`. Segments are placed at
+    offsets relative to the lowest load address, with any gaps between them
+    zero-filled — this is the actual flash image; the ELF's own headers,
+    section/symbol tables, and debug info are discarded.
+    """
+    elf = ELFFile(io.BytesIO(data))
+    segments = [seg for seg in elf.iter_segments() if seg["p_type"] == "PT_LOAD" and seg["p_filesz"] > 0]
+    if not segments:
+        raise ValueError("ELF file has no loadable (PT_LOAD) segments")
+
+    base = min(seg["p_paddr"] for seg in segments)
+    end = max(seg["p_paddr"] + seg["p_filesz"] for seg in segments)
+    flat = bytearray(end - base)
+    for seg in segments:
+        offset = seg["p_paddr"] - base
+        flat[offset:offset + seg["p_filesz"]] = seg.data()
+    return bytes(flat)
 
 
 # ── Image construction ───────────────────────────────────────────────────

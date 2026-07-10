@@ -6,6 +6,7 @@ import { Send, Trash2, Activity, TrendingUp, Pause, Play, Settings2, Zap, Square
 import { Input } from "@/components/ui/input";
 import { toast } from "sonner";
 import { useTcpStream } from "@/hooks/useTcpStream";
+import { formatEndpoint } from "@/contexts/TcpContext";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Label } from "@/components/ui/label";
 import { Switch } from "@/components/ui/switch";
@@ -195,7 +196,7 @@ export default function SendData() {
 
   const { throughput, series, hasRealData } = useMemo(() => {
     const W = 60, now = isPaused ? Math.floor(new Date(displayFeed[displayFeed.length - 1]?.timestamp ?? Date.now()).getTime() / 1000) : Math.floor(Date.now() / 1000);
-    const lbl = activeEndpoint ? (activeEndpoint.protocol === "usb-can" ? `USB:${activeEndpoint.comPort}` : `${activeEndpoint.ip}:${activeEndpoint.port}`) : "local";
+    const lbl = activeEndpoint ? formatEndpoint(activeEndpoint) : "local";
     const rxE = displayFeed.filter(f => f.type === 'rx' && f.raw); const isReal = rxE.length > 0;
     const rows: Record<string, number | string>[] = [];
     for (let i = W - 1; i >= 0; i--) { const t = now - i; rows.push({ time: new Date(t * 1000).toLocaleTimeString([], { hour12: false, minute: '2-digit', second: '2-digit' }), _t: t, [lbl]: 0 }); }
@@ -547,7 +548,7 @@ export default function SendData() {
           <div className="px-3 py-1 border-t border-border/20 flex justify-between bg-muted/20">
             <span className="text-[9px] text-muted-foreground font-mono">RX: {rxCount} pkts</span>
             <span className="text-[9px] text-muted-foreground font-mono">
-              {activeEndpoint ? (activeEndpoint.protocol === "usb-can" ? `USB:${activeEndpoint.comPort}` : `${activeEndpoint.ip}:${activeEndpoint.port}`) : "N/A"}
+              {activeEndpoint ? formatEndpoint(activeEndpoint) : "N/A"}
             </span>
           </div>
         </Card>

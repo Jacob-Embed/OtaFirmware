@@ -116,8 +116,17 @@ const HW_IN = ["DI1 (PA4)","DI2 (PA5)","DI3 (PA6)","DI4 (PA7)"];
 let logCounter = 0;
 let presetIdCounter = 100;
 let ruleIdCounter = 100;
-const CAN_OUTPUT_ID = "100";
-const CAN_INPUT_ID = "200";
+const CAN_OUTPUT_ID = "100";     // SRS 0x100 — broadcast DO output control (same frame for every board)
+const CAN_RX_BASE   = 0x180;     // SRS 0x180+N — board → host seq events/read-responses (liveness only here)
+const CAN_RX_MAX    = 0x1E4;     // 0x180+100
+const INPUT_RX_BASE = 0x280;     // SRS 0x280+N — board → host input-status heartbeat (DI bits)
+const INPUT_RX_MAX  = 0x2E4;     // 0x280+100
+const ONLINE_WINDOW_MS = 800;    // SRS UI-F-09 online/offline threshold
+const STALE_PRUNE_MS = 10_000;   // drop a Node-derived board entirely after this long silent — clears one-off phantoms
+
+// Real per-NodeID board identity, matching SequenceControl.tsx's discovery
+// scheme, instead of one synthetic board per USB/TCP connection.
+const nodeBoardId = (nodeId: number) => `Node ${nodeId}`;
 
 function encodeOutputs(outputs: boolean[]): [number, number] {
   let b0 = 0, b1 = 0;
@@ -159,6 +168,7 @@ export function BoardProvider({ children }: { children: ReactNode }) {
   const boardsRef = useRef(boards); boardsRef.current = boards;
   const sendRef = useRef(sendMessage); sendRef.current = sendMessage;
   const configsRef = useRef(configs); configsRef.current = configs;
+  const selectedBoardIdRef = useRef(selectedBoardId); selectedBoardIdRef.current = selectedBoardId;
   const connected = !!activeEndpoint && (status.includes("Streaming") || status.includes("BRIDGE_CONNECTED") || status.includes("ACTIVE"));
 
   useEffect(() => { saveJSON("boards.logs", logs.slice(-500)); }, [logs]);
@@ -318,7 +328,7 @@ export function BoardProvider({ children }: { children: ReactNode }) {
                   }
                 }
               } else {
-                merged.push({ ...b, outputs: b.outputs || Array(15).fill(false), inputs: b.inputs || Array(4).fill(false) });
+                merged.push({ ...b, outputs: b.outputs || merged[0]?.outputs || Array(15).fill(false), inputs: b.inputs || Array(4).fill(false) });
                 changed = true;
               }
             }
@@ -333,75 +343,147 @@ export function BoardProvider({ children }: { children: ReactNode }) {
     return () => clearInterval(interval);
   }, []);
 
-  // Auto-register from TCP or USB-CAN.
+  // Discover real per-NodeID boards from live CAN traffic (SRS 0x180+N /
+  // 0x280+N bands) and decode their input status — the same wire bands
+  // SequenceControl.tsx uses, so every page agrees on which boards exist and
+  // whether they're online. Replaces the old single-synthetic-board-per-
+  // connection scheme (which broke down to "USB:undefined" because a real
+  // multi-node CAN bus isn't "one board per USB port").
   //
-  // For MQTT/Hermes, the connection endpoint (e.g. 127.0.0.1:1883) is the
-  // BROKER, not a board — boards arrive via the /boards REST poll + announce
-  // topic. Synthesizing a "board" from the broker address is meaningless and
-  // produces phantom entries in the Board Control dropdown. So skip this
-  // branch when the transport is MQTT.
+  // MQTT/Hermes boards arrive via the /boards REST poll + announce topic
+  // instead (real board_id strings like "board-001"), so this is skipped
+  // for that transport.
   //
-  // Hercules-era TCP/UDP/USB-CAN still get the old behavior because in those
-  // worlds the endpoint really did identify the board.
+  // NOTE: TcpContext caps `feed` at 100 entries via `[...prev.slice(-99), rx]`
+  // — a FIFO shift, not append-only growth. Tracking "last processed" by
+  // array INDEX breaks the instant the buffer fills: index 99 stays "already
+  // seen" forever even though the array keeps shifting new frames into that
+  // slot, silently freezing discovery/liveness forever after the first ~100
+  // frames. Track by frame TIMESTAMP instead — a property of the frame's
+  // content, unaffected by the array reshuffling underneath it.
+  const lastProcessedTsRef = useRef(0);
   useEffect(() => {
-    if (!connected || !activeEndpoint) return;
-    if (activeEndpoint.protocol === "mqtt") return;
-    const isSerial = activeEndpoint.protocol === "usb-can";
-    const boardId = isSerial
-      ? `USB:${activeEndpoint.comPort}`
-      : `${activeEndpoint.ip}:${activeEndpoint.port}`;
-    setBoards(prev => {
-      const exists = prev.find(b => b.id === boardId);
-      if (exists) return prev.map(b => b.id === boardId ? { ...b, status: "online" as const, last_heartbeat: Date.now()/1000 } : b);
-      return [...prev, {
-        id: boardId, outputs: Array(15).fill(false), inputs: Array(4).fill(false),
-        status: "online" as const,
-        ip: isSerial ? (activeEndpoint.comPort || "") : activeEndpoint.ip,
-        port: isSerial ? (activeEndpoint.baudRate || 115200) : Number(activeEndpoint.port),
-        last_heartbeat: Date.now()/1000,
-      }];
-    });
-    setConfigs(prev => prev[boardId] ? prev : { ...prev, [boardId]: { boardName: "", outputNames: [...HW_OUT], inputNames: [...HW_IN], timerPresets: [], inputRules: [] } });
-    setSelectedBoardId(prev => prev || boardId);
-  }, [connected, activeEndpoint]);
+    if (!activeEndpoint || activeEndpoint.protocol === "mqtt") return;
+    if (feed.length === 0) return;
 
-  // Parse RX: 200#XX → inputs
-  useEffect(() => {
-    if (feed.length === 0 || !activeEndpoint) return;
-    const latest = feed[feed.length - 1];
-    if (latest.type !== 'rx') return;
-    const isSerial = activeEndpoint.protocol === "usb-can";
-    const boardId = isSerial
-      ? `USB:${activeEndpoint.comPort}`
-      : `${activeEndpoint.ip}:${activeEndpoint.port}`;
-    let text = latest.message;
-    if (latest.raw) {
-      const bytes: number[] = [];
-      for (let i = 0; i < latest.raw.length; i += 2) bytes.push(parseInt(latest.raw.slice(i, i + 2), 16));
-      text = new TextDecoder('utf-8', { fatal: false }).decode(new Uint8Array(bytes));
-    }
-    for (const line of text.split(/[\r\n]+/).filter(l => l.trim())) {
-      const h = line.indexOf('#');
-      if (h === -1) continue;
-      if (line.slice(0, h).trim() === CAN_INPUT_ID) {
+    const seenNodes = new Map<number, number>();       // nodeId → last-seen ts (ms)
+    const inputsByNode = new Map<number, boolean[]>();  // nodeId → decoded DI bits
+    let maxTs = lastProcessedTsRef.current;
+
+    for (const f of feed) {
+      if (f.type !== 'rx') continue;
+      const frameTs = new Date(f.timestamp).getTime() || 0;
+      if (frameTs <= lastProcessedTsRef.current) continue;
+      if (frameTs > maxTs) maxTs = frameTs;
+      let text = f.message;
+      if (f.raw) {
+        const bytes: number[] = [];
+        for (let k = 0; k < f.raw.length; k += 2) bytes.push(parseInt(f.raw.slice(k, k + 2), 16));
+        text = new TextDecoder('utf-8', { fatal: false }).decode(new Uint8Array(bytes));
+      }
+      for (const line of text.split(/[\r\n]+/).filter(l => l.trim())) {
+        const h = line.indexOf('#');
+        if (h === -1) continue;
+        const canId = parseInt(line.slice(0, h).trim(), 16);
+        if (Number.isNaN(canId)) continue;
+
+        let node: number | null = null;
+        if (canId >= CAN_RX_BASE + 1 && canId <= CAN_RX_MAX) node = canId - CAN_RX_BASE;
+        else if (canId >= INPUT_RX_BASE + 1 && canId <= INPUT_RX_MAX) node = canId - INPUT_RX_BASE;
+        if (node === null) continue;
+
+        const ts = new Date(f.timestamp).getTime() || Date.now();
+        const prevTs = seenNodes.get(node);
+        if (prevTs === undefined || ts > prevTs) seenNodes.set(node, ts);
+
+        // Only the 0x280+N band carries the DI-status byte.
+        if (canId < INPUT_RX_BASE + 1 || canId > INPUT_RX_MAX) continue;
         const v = parseInt(line.slice(h + 1).trim().slice(0, 2), 16);
-        if (!isNaN(v)) {
-          const newInputs = decodeInputs(v);
-          setBoards(prev => prev.map(b => {
-            if (b.id !== boardId) return b;
-            // Only create new state if inputs actually changed
-            const same = b.inputs.every((val, i) => val === newInputs[i]);
-            if (same) return b; // same reference = no re-render
-            return { ...b, inputs: newInputs, last_heartbeat: Date.now()/1000, status: "online" };
-          }));
-        }
+        if (!isNaN(v)) inputsByNode.set(node, decodeInputs(v));
       }
     }
+    lastProcessedTsRef.current = maxTs;
+    if (seenNodes.size === 0) return;
+
+    setBoards(prev => {
+      const next = [...prev];
+      for (const [node, ts] of seenNodes) {
+        const id = nodeBoardId(node);
+        const newInputs = inputsByNode.get(node);
+        const idx = next.findIndex(b => b.id === id);
+        if (idx === -1) {
+          // Outputs are a single shared fleet-wide relay state (SRS 0x100 is a
+          // broadcast — there is no per-node output CAN ID), so a newly
+          // discovered board starts mirroring whatever the fleet already shows.
+          next.push({
+            id, outputs: next[0]?.outputs ?? Array(15).fill(false), inputs: newInputs ?? Array(4).fill(false),
+            status: "online", ip: "Node", port: node, last_heartbeat: ts / 1000,
+          });
+        } else {
+          const existing = next[idx];
+          next[idx] = { ...existing, status: "online", last_heartbeat: ts / 1000, inputs: newInputs ?? existing.inputs };
+        }
+      }
+      return next;
+    });
+    setConfigs(prev => {
+      let changed = false;
+      const merged = { ...prev };
+      for (const node of seenNodes.keys()) {
+        const id = nodeBoardId(node);
+        if (!merged[id]) { merged[id] = { boardName: "", outputNames: [...HW_OUT], inputNames: [...HW_IN], timerPresets: [], inputRules: [] }; changed = true; }
+      }
+      return changed ? merged : prev;
+    });
+    setSelectedBoardId(prev => prev ?? nodeBoardId([...seenNodes.keys()][0]));
   }, [feed, activeEndpoint]);
+
+  // Per-node online/offline timeout (SRS UI-F-09, ONLINE_WINDOW_MS) — keeps a
+  // node that's gone quiet reflected as offline everywhere, not just on the
+  // page that happens to be open when the last frame arrived. Also prunes a
+  // Node-derived board entirely once it's been silent for STALE_PRUNE_MS —
+  // this context is a top-level provider that's always mounted, so a one-off
+  // stray/echoed frame (seen once, never again) would otherwise leave a
+  // permanent phantom "offline" entry that no other page (whose discovery
+  // state only accumulates while that page happens to be open) ever shows.
+  useEffect(() => {
+    if (!activeEndpoint || activeEndpoint.protocol === "mqtt") return;
+    const id = setInterval(() => {
+      const now = Date.now();
+      setBoards(prev => {
+        let changed = false;
+        const next: BoardData[] = [];
+        for (const b of prev) {
+          if (!b.id.startsWith("Node ")) { next.push(b); continue; }
+          const silentMs = now - b.last_heartbeat * 1000;
+          if (silentMs > STALE_PRUNE_MS) {
+            changed = true;
+            setRunningTimers(rt => { const n = { ...rt }; delete n[b.id]; return n; });
+            if (selectedBoardIdRef.current === b.id) setSelectedBoardId(null);
+            continue; // pruned — not pushed to next
+          }
+          if (b.status === "online" && silentMs > ONLINE_WINDOW_MS) {
+            changed = true;
+            setRunningTimers(rt => { const n = { ...rt }; delete n[b.id]; return n; });
+            addLog(b.id, "output", 0, false, "Node offline - All Outputs Reset to OFF");
+            next.push({ ...b, status: "offline" as const, inputs: Array(4).fill(false), outputs: Array(15).fill(false) });
+          } else {
+            next.push(b);
+          }
+        }
+        return changed ? next : prev;
+      });
+    }, 250);
+    return () => clearInterval(id);
+  }, [activeEndpoint, addLog]);
 
   // Track changes + evaluate input rules (only on actual value changes)
   useEffect(() => {
     const prev = prevBoardsRef.current;
+    // Outputs are a single shared fleet-wide relay state (see the discovery
+    // effect above), so every board's `outputs` array changes identically at
+    // the same time — log that change once, not once per board.
+    let outputsLoggedThisPass = false;
     for (const board of boards) {
       const old = prev.find(b => b.id === board.id);
       if (!old) continue;
@@ -413,7 +495,10 @@ export function BoardProvider({ children }: { children: ReactNode }) {
       if (!inputsChanged && !outputsChanged) continue;
 
       if (inputsChanged) board.inputs.forEach((v, i) => { if (v !== old.inputs[i]) addLog(board.id, "input", i, v); });
-      if (outputsChanged) board.outputs.forEach((v, i) => { if (v !== old.outputs[i]) addLog(board.id, "output", i, v); });
+      if (outputsChanged && !outputsLoggedThisPass) {
+        outputsLoggedThisPass = true;
+        board.outputs.forEach((v, i) => { if (v !== old.outputs[i]) addLog(board.id, "output", i, v); });
+      }
 
       if (!inputsChanged) continue; // rules only fire on input changes
 
@@ -483,10 +568,10 @@ export function BoardProvider({ children }: { children: ReactNode }) {
                 return (tc?.onDelaySec ?? 0) === 0;
               });
               if (zeroDelayOutputs.length > 0) {
-                setBoards(p => p.map(b => b.id === board.id ? { ...b, outputs: updated } : b));
+                setBoards(p => p.map(b => ({ ...b, outputs: updated })));
                 sendFrame(updated, sendRef.current);
               } else {
-                setBoards(p => p.map(b => b.id === board.id ? { ...b, outputs: updated } : b));
+                setBoards(p => p.map(b => ({ ...b, outputs: updated })));
               }
             } else {
               // Not linked — immediate
@@ -535,10 +620,10 @@ export function BoardProvider({ children }: { children: ReactNode }) {
                 return (tc?.offDelaySec ?? 0) === 0;
               });
               if (zeroDelayOutputs.length > 0) {
-                setBoards(p => p.map(b => b.id === board.id ? { ...b, outputs: updated } : b));
+                setBoards(p => p.map(b => ({ ...b, outputs: updated })));
                 sendFrame(updated, sendRef.current);
               } else {
-                setBoards(p => p.map(b => b.id === board.id ? { ...b, outputs: updated } : b));
+                setBoards(p => p.map(b => ({ ...b, outputs: updated })));
               }
             } else {
               for (const a of rule.actions) {
@@ -549,7 +634,7 @@ export function BoardProvider({ children }: { children: ReactNode }) {
           }
 
           if (changed && !linkedTimer) {
-            setBoards(p => p.map(b => b.id === board.id ? { ...b, outputs: updated } : b));
+            setBoards(p => p.map(b => ({ ...b, outputs: updated })));
             sendFrame(updated, sendRef.current);
             const affectedIndices = rule.actions.map(a => a.outputIndex);
             setRunningTimers(prev => ({
@@ -579,7 +664,7 @@ export function BoardProvider({ children }: { children: ReactNode }) {
               if (board) {
                 const updated = [...board.outputs];
                 updated[t.outputIndex] = t.value;
-                setBoards(p => p.map(b => b.id === boardId ? { ...b, outputs: updated } : b));
+                setBoards(p => p.map(b => ({ ...b, outputs: updated })));
                 sendFrame(updated, sendRef.current);
                 addLog(boardId, "timer", t.outputIndex, t.value,
                   `${t.name} — DO${t.outputIndex+1} → ${t.value?"ON":"OFF"}`);
@@ -615,13 +700,18 @@ export function BoardProvider({ children }: { children: ReactNode }) {
   }, [addLog]);
 
   // ── Toggle output: checks timer config for ON/OFF delays ──
+  //
+  // Outputs are a single shared fleet-wide relay state — SRS 0x100 is a
+  // broadcast frame with no per-node variant, so every board's outputs
+  // array always mirrors the same value. `boardId` here only selects whose
+  // Board Configuration timer presets govern the ON/OFF delay.
   const toggleOutput = useCallback((boardId: string, outputIndex: number, value: boolean) => {
     // Always update UI immediately
-    setBoards(prev => prev.map(b => {
-      if (b.id !== boardId) return b;
-      const o = [...b.outputs]; o[outputIndex] = value;
-      return { ...b, outputs: o };
-    }));
+    setBoards(prev => {
+      const base = prev.find(b => b.id === boardId)?.outputs ?? prev[0]?.outputs ?? Array(15).fill(false);
+      const o = [...base]; o[outputIndex] = value;
+      return prev.map(b => ({ ...b, outputs: o }));
+    });
 
     // Check if this output has a timer preset
     const cfg = configsRef.current[boardId];
@@ -652,9 +742,9 @@ export function BoardProvider({ children }: { children: ReactNode }) {
     }
   }, [addLog]);
 
-  // All ON / All OFF — respects per-output timers
+  // All ON / All OFF — respects per-output timers. Fleet-wide (see toggleOutput).
   const writeOutputs = useCallback((boardId: string, outputs: boolean[]) => {
-    setBoards(prev => prev.map(b => b.id === boardId ? { ...b, outputs } : b));
+    setBoards(prev => prev.map(b => ({ ...b, outputs })));
 
     const cfg = configsRef.current[boardId];
     const instantOutputs = [...outputs];
@@ -745,7 +835,7 @@ export function BoardProvider({ children }: { children: ReactNode }) {
     }
 
     // Apply immediate changes
-    setBoards(p => p.map(b => b.id === boardId ? { ...b, outputs: updated } : b));
+    setBoards(p => p.map(b => ({ ...b, outputs: updated })));
     if (updated.some((v, i) => v !== board.outputs[i])) {
       sendFrame(updated, sendRef.current);
     }
@@ -782,7 +872,7 @@ export function BoardProvider({ children }: { children: ReactNode }) {
           updated[o.outputIndex] = false;
           addLog(boardId, "timer", o.outputIndex, false, `${preset.name}: DO${o.outputIndex+1} → OFF (stopped)`);
         }
-        setBoards(p => p.map(b => b.id === boardId ? { ...b, outputs: updated } : b));
+        setBoards(p => p.map(b => ({ ...b, outputs: updated })));
         sendFrame(updated, sendRef.current);
       }
     }

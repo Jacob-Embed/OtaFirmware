@@ -19,6 +19,16 @@ export interface ActiveEndpoint {
   channel?: number;        // canalystii channel index (0 = CAN1, 1 = CAN2)
 }
 
+// Human-readable connection label — a canalystii endpoint has no comPort
+// (it's addressed by channel index, not a serial port), so that field must
+// not be used here.
+export function formatEndpoint(endpoint: ActiveEndpoint | null): string {
+  if (!endpoint) return "";
+  if (endpoint.protocol !== "usb-can") return `${endpoint.ip}:${endpoint.port}`;
+  if (endpoint.canInterface === "canalystii") return `CAN${(endpoint.channel ?? 0) + 1} @ ${endpoint.baudRate || 500000}bps`;
+  return endpoint.comPort || "USB-CAN";
+}
+
 interface TcpContextType {
   feed: Interaction[];
   status: string;

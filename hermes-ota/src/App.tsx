@@ -22,6 +22,8 @@ import BoardConfig from "./pages/BoardConfig";
 import HermesOta from "./pages/HermesOta";
 import SequenceControl from "./pages/SequenceControl";
 import TimingConfig from "./pages/TimingConfig";
+import Provisioning from "./pages/Provisioning";
+import CanOta from "./pages/CanOta";
 
 const queryClient = new QueryClient();
 
@@ -62,6 +64,8 @@ const App = () => (
                         <Route path="/ota" element={<HermesOta />} />
                         <Route path="/sequence" element={<SequenceControl />} />
                         <Route path="/timing" element={<TimingConfig />} />
+                        <Route path="/provisioning" element={<Provisioning />} />
+                        <Route path="/can-ota" element={<CanOta />} />
                         <Route path="*" element={<NotFound />} />
                       </Routes>
                     </RequireAuth>

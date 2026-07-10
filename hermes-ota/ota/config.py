@@ -80,6 +80,7 @@ class Settings(BaseSettings):
     enforce_anti_rollback: bool = True          # SRS R3
     online_window_s: float = 5.0
     ota_session_timeout_s: int = 300
+    stale_board_prune_s: float = 86400.0        # drop a board from the fleet after this long offline (default 24h)
 
     # ── Fleet ──
     max_fleet_size: int = 100

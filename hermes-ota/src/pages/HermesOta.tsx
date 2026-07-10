@@ -127,7 +127,7 @@ export default function HermesOta() {
     uploadFirmware, activateFirmware, overrideFirmwareVersion, deleteFirmware,
     bulkTransport, setBulkTransport, tcpPushState, startTcpPush, stopTcpPush,
     serialPorts, refreshSerialPorts, serialLinkState, connectSerial, disconnectSerial,
-    startOta, abortOta, startBroker, stopBroker, refreshBoards,
+    startOta, abortOta, startBroker, stopBroker, refreshBoards, removeBoard,
   } = useHermes();
 
   const [selected, setSelected] = useState<Set<string>>(new Set());
@@ -436,19 +436,21 @@ export default function HermesOta() {
         </CardHeader>
         <CardContent className="space-y-2">
           <div className="flex items-center gap-2">
-            <input ref={fileRef} type="file" accept=".bin" onChange={onPickFile} className="hidden" />
+            <input ref={fileRef} type="file" accept=".bin,.elf" onChange={onPickFile} className="hidden" />
             <Button onClick={() => fileRef.current?.click()} disabled={uploading} size="sm" className="gap-1">
               {uploading ? <Loader2 className="h-3 w-3 animate-spin" /> : <FileUp className="h-3 w-3" />}
-              Load .bin
+              Load .bin / .elf
             </Button>
             <span className="text-xs text-muted-foreground">
-              Add as many signed images as you like — pick which one is active before starting OTA.
+              A pre-signed .bin uploads as-is. A raw .elf or flat .bin is auto-extracted and wrapped as an
+              UNSIGNED image (refused if signed firmware is required by policy) — pick which one is active
+              before starting OTA.
             </span>
           </div>
 
           {firmwareLibrary.length === 0 ? (
             <div className="text-xs text-muted-foreground p-3 border border-dashed rounded">
-              No images loaded. Use a `.bin` produced by ota/sign_image.py.
+              No images loaded. Drop in a raw .elf/.bin (auto-wrapped unsigned) or a signed .bin from ota/sign_image.py.
             </div>
           ) : (
             <div className="space-y-1">
@@ -508,7 +510,7 @@ export default function HermesOta() {
           ) : (
             <div className="space-y-1">
               {boards.map((b) => (
-                <BoardRow key={b.board_id} b={b} checked={selected.has(b.board_id)} onToggle={() => toggle(b.board_id)} />
+                <BoardRow key={b.board_id} b={b} checked={selected.has(b.board_id)} onToggle={() => toggle(b.board_id)} onRemove={() => removeBoard(b.board_id)} />
               ))}
             </div>
           )}
@@ -629,7 +631,7 @@ function FirmwareRow({
   );
 }
 
-function BoardRow({ b, checked, onToggle }: { b: Board; checked: boolean; onToggle: () => void }) {
+function BoardRow({ b, checked, onToggle, onRemove }: { b: Board; checked: boolean; onToggle: () => void; onRemove: () => void }) {
   const stale = !b.online ? Math.round(ageMs(b.last_seen) / 1000) : 0;
   return (
     <label
@@ -646,6 +648,19 @@ function BoardRow({ b, checked, onToggle }: { b: Board; checked: boolean; onTogg
       <span className="text-muted-foreground">{b.ip || "—"}</span>
       {b.trial_mode && <Badge variant="outline" className="border-amber-500/40 text-amber-300 ml-auto">TRIAL</Badge>}
       {!b.online && <span className="text-muted-foreground/60 ml-auto">offline {stale}s</span>}
+      <Button
+        variant="ghost"
+        size="icon"
+        className="h-5 w-5 ml-2 text-muted-foreground hover:text-destructive shrink-0"
+        title={`Remove ${b.board_id} from the fleet`}
+        onClick={(e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          if (window.confirm(`Remove ${b.board_id} from the fleet? It will reappear if it announces itself again.`)) onRemove();
+        }}
+      >
+        <Trash2 className="h-3 w-3" />
+      </Button>
     </label>
   );
 }

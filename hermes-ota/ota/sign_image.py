@@ -4,6 +4,10 @@ Usage:
     python -m ota.sign_image --out fixtures/test.bin
         # generates a 16 KB random payload, signs with ota/keys/release.pem
     python -m ota.sign_image --payload my_app.bin --out fixtures/my_app.bin --version 1.2.3
+    python -m ota.sign_image --payload my_app.elf --out fixtures/my_app.bin --version 1.2.3
+        # .elf is detected automatically — the loadable (PT_LOAD) segments are
+        # extracted into a flat binary before wrapping/signing, same result as
+        # `objcopy -O binary my_app.elf my_app.bin` would give you.
     python -m ota.sign_image --out fixtures/unsigned.bin --no-sign
 """
 from __future__ import annotations
@@ -13,7 +17,7 @@ import os
 import sys
 from pathlib import Path
 
-from .image import build_image, generate_keypair, split_image, validate_payload, verify_signature
+from .image import build_image, elf_to_flat_binary, generate_keypair, is_elf, split_image, validate_payload, verify_signature
 
 
 def main() -> int:
@@ -28,7 +32,12 @@ def main() -> int:
     args = p.parse_args()
 
     if args.payload:
-        payload = Path(args.payload).read_bytes()
+        raw = Path(args.payload).read_bytes()
+        if is_elf(raw):
+            payload = elf_to_flat_binary(raw)
+            print(f"extracted {len(payload)} flat bytes from ELF load segments ({args.payload})")
+        else:
+            payload = raw
     else:
         payload = os.urandom(args.size)
 
