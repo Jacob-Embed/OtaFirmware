@@ -7,7 +7,6 @@ import { Button } from "@/components/ui/button";
 import { Loader2 } from "lucide-react";
 import { toast } from "sonner";
 import { useHermes } from "@/contexts/HermesContext";
-import logo from "@/assets/hermes-logo.svg";
 
 const MIN_PASSWORD_LEN = 8;
 
@@ -44,9 +43,9 @@ export default function Signup() {
     <div className="min-h-screen flex items-center justify-center p-4">
       <Card className="w-full max-w-sm">
         <CardHeader className="items-center text-center space-y-2">
-          <img src={logo} alt="Hermes" className="h-10 w-10" />
+          <img src="/logo.jpg" alt="Embed I/O Monitoring" className="h-10 w-10 rounded" />
           <CardTitle>Create an account</CardTitle>
-          <CardDescription>Hermes OTA operator signup</CardDescription>
+          <CardDescription>Embed I/O Monitoring operator signup</CardDescription>
         </CardHeader>
         <CardContent>
           <form onSubmit={onSubmit} className="space-y-4">

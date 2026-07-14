@@ -1,6 +1,7 @@
-import { createContext, useContext, useState, useEffect, useRef, useCallback, ReactNode } from "react";
+import { createContext, useContext, useState, useEffect, useMemo, useRef, useCallback, ReactNode } from "react";
 import { useTcpStream } from "@/hooks/useTcpStream";
 import { useHermes } from "@/contexts/HermesContext";
+import { API_BASE } from "@/lib/backend";
 
 // ── Types ────────────────────────────────────────────────────────────────
 
@@ -22,6 +23,13 @@ export interface BoardLogEntry {
   value: boolean;
   label: string;
   timestamp: string;
+}
+
+export interface AlarmEntry {
+  id: string;
+  severity: "critical" | "warning";
+  message: string;
+  since: number; // ms epoch — when this condition first became true
 }
 
 // Timer with multiple outputs, each with ON/OFF delay
@@ -93,6 +101,9 @@ interface BoardContextType {
   addInputRule: (boardId: string, rule: Omit<InputRule, "id">) => void;
   removeInputRule: (boardId: string, ruleId: number) => void;
   toggleInputRule: (boardId: string, ruleId: number) => void;
+  alarms: AlarmEntry[];
+  acknowledgedAlarmIds: string[];
+  acknowledgeAlarm: (id: string) => void;
 }
 
 const BoardContext = createContext<BoardContextType | null>(null);
@@ -112,6 +123,12 @@ const DEFAULT_CONFIG: BoardConfig = {
 
 const HW_OUT = ["DO1 (PA8)","DO2 (PA9)","DO3 (PA10)","DO4 (PA11)","DO6 (PC6)","DO7 (PC7)","DO8 (PC8)","DO9 (PC9)","DO10 (PB12)","DO11 (PB13)","DO12 (PB14)","DO13 (PB15)","DO14 (PA15)","DO15 (PD0)","DO16"];
 const HW_IN = ["DI1 (PA4)","DI2 (PA5)","DI3 (PA6)","DI4 (PA7)"];
+
+// TEMPORARY — shows one placeholder board so Board Control's layout can be
+// previewed with nothing connected. Auto-clears the moment any real board
+// (CAN-discovered or Hermes/MQTT) shows up; remove this block entirely once
+// it's no longer needed for UI review.
+const DEMO_BOARD_ID = "Demo Board";
 
 let logCounter = 0;
 let presetIdCounter = 100;
@@ -156,7 +173,7 @@ export function BoardProvider({ children }: { children: ReactNode }) {
 
   const [boards, setBoards] = useState<BoardData[]>([]);
   const [selectedBoardId, setSelectedBoardId] = useState<string | null>(null);
-  const isDemo = false;
+  const isDemo = boards.length === 1 && boards[0].id === DEMO_BOARD_ID;
   const [logs, setLogs] = useState<BoardLogEntry[]>(() => loadJSON("boards.logs", []));
   const [configs, setConfigs] = useState<Record<string, BoardConfig>>(() => loadJSON("boards.configs", {}));
   const [runningTimers, setRunningTimers] = useState<Record<string, RunningTimer[]>>({});
@@ -173,15 +190,26 @@ export function BoardProvider({ children }: { children: ReactNode }) {
 
   useEffect(() => { saveJSON("boards.logs", logs.slice(-500)); }, [logs]);
   useEffect(() => { saveJSON("boards.configs", configs); }, [configs]);
+  // Outputs are fleet-wide/shared (see toggleOutput/writeOutputs) — persist
+  // the last-commanded state so a page reload, sleep, or PC restart shows
+  // what was actually last sent to the board instead of resetting to "off".
+  useEffect(() => {
+    if (boards[0]?.outputs) saveJSON("boards.outputs", boards[0].outputs);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [boards[0]?.outputs]);
 
-  // Reset all I/O to LOW when connection drops
+  // Reset inputs to LOW when connection drops — those are live sensor
+  // readings, unknown once we stop hearing from the board. Outputs are NOT
+  // reset: they're physically latched relays on the board itself, which
+  // don't revert just because the CAN link (or the PC) went to sleep. The
+  // last commanded state stays displayed, matching physical reality — see
+  // the persisted "boards.outputs" load/save below.
   useEffect(() => {
     if (!connected) {
       setBoards(prev => prev.map(b => ({
         ...b,
         status: "offline" as const,
         inputs: Array(4).fill(false),
-        outputs: Array(15).fill(false),
       })));
     }
   }, [connected]);
@@ -189,7 +217,7 @@ export function BoardProvider({ children }: { children: ReactNode }) {
   // ── Sync configs to backend DB ──
   const syncConfigToBackend = useCallback(async (boardId: string, cfg: BoardConfig) => {
     try {
-      await fetch("http://localhost:8100/config", {
+      await fetch(`${API_BASE}/config`, {
         method: "POST",
         headers: { "Content-Type": "application/json", ...authHeaders() },
         body: JSON.stringify({
@@ -204,7 +232,7 @@ export function BoardProvider({ children }: { children: ReactNode }) {
 
   const syncTimerToBackend = useCallback(async (boardId: string, preset: Omit<TimerPreset, "id"> & { id?: number }) => {
     try {
-      const res = await fetch("http://localhost:8100/timers", {
+      const res = await fetch(`${API_BASE}/timers`, {
         method: "POST",
         headers: { "Content-Type": "application/json", ...authHeaders() },
         body: JSON.stringify({ board_id: boardId, name: preset.name, outputs: preset.outputs, enabled: preset.enabled }),
@@ -216,7 +244,7 @@ export function BoardProvider({ children }: { children: ReactNode }) {
 
   const syncRuleToBackend = useCallback(async (boardId: string, rule: Omit<InputRule, "id"> & { id?: number }) => {
     try {
-      await fetch("http://localhost:8100/rules", {
+      await fetch(`${API_BASE}/rules`, {
         method: "POST",
         headers: { "Content-Type": "application/json", ...authHeaders() },
         body: JSON.stringify({
@@ -229,15 +257,15 @@ export function BoardProvider({ children }: { children: ReactNode }) {
   }, [authHeaders]);
 
   const deleteTimerFromBackend = useCallback(async (timerId: number) => {
-    try { await fetch(`http://localhost:8100/timers/${timerId}`, { method: "DELETE", headers: authHeaders() }); } catch {}
+    try { await fetch(`${API_BASE}/timers/${timerId}`, { method: "DELETE", headers: authHeaders() }); } catch {}
   }, [authHeaders]);
 
   const deleteRuleFromBackend = useCallback(async (ruleId: number) => {
-    try { await fetch(`http://localhost:8100/rules/${ruleId}`, { method: "DELETE", headers: authHeaders() }); } catch {}
+    try { await fetch(`${API_BASE}/rules/${ruleId}`, { method: "DELETE", headers: authHeaders() }); } catch {}
   }, [authHeaders]);
 
   const toggleRuleOnBackend = useCallback(async (ruleId: number) => {
-    try { await fetch(`http://localhost:8100/rules/${ruleId}/toggle`, { method: "PATCH", headers: authHeaders() }); } catch {}
+    try { await fetch(`${API_BASE}/rules/${ruleId}/toggle`, { method: "PATCH", headers: authHeaders() }); } catch {}
   }, [authHeaders]);
 
   // Load configs from backend — re-runs on login since /config requires auth
@@ -246,7 +274,7 @@ export function BoardProvider({ children }: { children: ReactNode }) {
     if (!token) return;
     const loadFromBackend = async () => {
       try {
-        const res = await fetch("http://localhost:8100/config", { headers: authHeaders() });
+        const res = await fetch(`${API_BASE}/config`, { headers: authHeaders() });
         const data = await res.json();
         if (data && typeof data === "object" && Object.keys(data).length > 0) {
           setConfigs(prev => {
@@ -291,7 +319,7 @@ export function BoardProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     const fetchBoards = async () => {
       try {
-        const res = await fetch("http://localhost:8100/boards", { headers: authHeaders() });
+        const res = await fetch(`${API_BASE}/boards`, { headers: authHeaders() });
         const data = await res.json();
         if (Array.isArray(data) && data.length > 0) {
           // Prune any cached phantom entries — boards whose ID looks like an
@@ -308,13 +336,22 @@ export function BoardProvider({ children }: { children: ReactNode }) {
             for (const b of data) {
               const idx = merged.findIndex(m => m.id === b.id);
               if (idx >= 0) {
-                // Only update if status or inputs actually changed
                 const existing = merged[idx];
                 const newInputs = b.inputs || existing.inputs;
                 const inputsSame = existing.inputs.every((v: boolean, i: number) => v === newInputs[i]);
-                if (existing.status !== b.status || !inputsSame) {
+                const backendOutputs: boolean[] | undefined = b.outputs;
+                const outputsSame = !backendOutputs || existing.outputs.every((v: boolean, i: number) => v === backendOutputs[i]);
+                if (existing.status !== b.status || !inputsSame || !outputsSame) {
                   const wentOffline = existing.status === "online" && b.status === "offline";
-                  const newOutputs = wentOffline ? Array(15).fill(false) : existing.outputs;
+                  // Relays are physically latched — they do NOT reset
+                  // themselves when the board drops off the bus (a backend
+                  // restart is exactly this transition, every time), so keep
+                  // showing the last known state instead of fabricating an
+                  // "all OFF" reset here. Only adopt a new outputs value
+                  // when the backend actually reports one that differs —
+                  // e.g. a real CAN output-echo confirmation (main.py's
+                  // _handle_can_rx, 0x301-0x364 band) once the board is back.
+                  const newOutputs = !outputsSame && backendOutputs ? backendOutputs : existing.outputs;
                   merged[idx] = { ...existing, status: b.status, ip: b.ip, port: b.port, last_heartbeat: b.last_heartbeat, inputs: newInputs, outputs: newOutputs };
                   changed = true;
                   if (wentOffline) {
@@ -323,8 +360,7 @@ export function BoardProvider({ children }: { children: ReactNode }) {
                       delete next[existing.id];
                       return next;
                     });
-                    addLog(existing.id, "output", 0, false, "Connection Lost - All Outputs Reset to OFF");
-                    // Assuming hardware resets itself, we only update UI state to match.
+                    addLog(existing.id, "output", 0, false, "Connection Lost");
                   }
                 }
               } else {
@@ -414,9 +450,12 @@ export function BoardProvider({ children }: { children: ReactNode }) {
         if (idx === -1) {
           // Outputs are a single shared fleet-wide relay state (SRS 0x100 is a
           // broadcast — there is no per-node output CAN ID), so a newly
-          // discovered board starts mirroring whatever the fleet already shows.
+          // discovered board starts mirroring whatever the fleet already
+          // shows — or, if this is the first board since a page reload,
+          // whatever was last commanded (persisted below), not a blind
+          // "all off" guess that could contradict the board's real relays.
           next.push({
-            id, outputs: next[0]?.outputs ?? Array(15).fill(false), inputs: newInputs ?? Array(4).fill(false),
+            id, outputs: next[0]?.outputs ?? loadJSON("boards.outputs", Array(15).fill(false)), inputs: newInputs ?? Array(4).fill(false),
             status: "online", ip: "Node", port: node, last_heartbeat: ts / 1000,
           });
         } else {
@@ -465,8 +504,11 @@ export function BoardProvider({ children }: { children: ReactNode }) {
           if (b.status === "online" && silentMs > ONLINE_WINDOW_MS) {
             changed = true;
             setRunningTimers(rt => { const n = { ...rt }; delete n[b.id]; return n; });
-            addLog(b.id, "output", 0, false, "Node offline - All Outputs Reset to OFF");
-            next.push({ ...b, status: "offline" as const, inputs: Array(4).fill(false), outputs: Array(15).fill(false) });
+            addLog(b.id, "output", 0, false, "Node offline");
+            // Outputs are physically latched on the board — they don't reset
+            // just because we stopped hearing its heartbeat. Only inputs
+            // (live readings) become unknown/LOW when offline.
+            next.push({ ...b, status: "offline" as const, inputs: Array(4).fill(false) });
           } else {
             next.push(b);
           }
@@ -476,6 +518,33 @@ export function BoardProvider({ children }: { children: ReactNode }) {
     }, 250);
     return () => clearInterval(id);
   }, [activeEndpoint, addLog]);
+
+  // TEMPORARY demo board — see DEMO_BOARD_ID comment above.
+  useEffect(() => {
+    const hasReal = boards.some(b => b.id !== DEMO_BOARD_ID);
+    if (hasReal) {
+      if (boards.some(b => b.id === DEMO_BOARD_ID)) {
+        setBoards(prev => prev.filter(b => b.id !== DEMO_BOARD_ID));
+        setSelectedBoardId(prev => (prev === DEMO_BOARD_ID ? null : prev));
+      }
+      return;
+    }
+    if (boards.length === 0) {
+      setBoards([{
+        id: DEMO_BOARD_ID,
+        outputs: Array(15).fill(false),
+        inputs: [false, false, false, false],
+        status: "online",
+        ip: "Demo", port: 0,
+        last_heartbeat: Date.now() / 1000,
+      }]);
+      setConfigs(prev => prev[DEMO_BOARD_ID] ? prev : {
+        ...prev,
+        [DEMO_BOARD_ID]: { boardName: "", outputNames: [...HW_OUT], inputNames: [...HW_IN], timerPresets: [], inputRules: [] },
+      });
+      setSelectedBoardId(prev => prev ?? DEMO_BOARD_ID);
+    }
+  }, [boards]);
 
   // Track changes + evaluate input rules (only on actual value changes)
   useEffect(() => {
@@ -906,7 +975,8 @@ export function BoardProvider({ children }: { children: ReactNode }) {
 
   const refreshBoards = useCallback(() => {
     const now = Date.now()/1000;
-    setBoards(prev => prev.map(b => b.status === "online" && now - b.last_heartbeat > 10 ? { ...b, status: "offline" as const, inputs: Array(4).fill(false), outputs: Array(15).fill(false) } : b));
+    // Outputs stay as last commanded — see the offline-transition note above.
+    setBoards(prev => prev.map(b => b.status === "online" && now - b.last_heartbeat > 10 ? { ...b, status: "offline" as const, inputs: Array(4).fill(false) } : b));
   }, []);
 
   const selectBoard = useCallback((id: string) => { setSelectedBoardId(id); }, []);
@@ -921,12 +991,59 @@ export function BoardProvider({ children }: { children: ReactNode }) {
     });
   }, [syncConfigToBackend]);
 
+  // ── Alarms ───────────────────────────────────────────────────────────
+  // Real, derived conditions — a board reported offline (SRS UI-F-09 window
+  // already expired) or the CAN bus link itself dropped. No fabricated data:
+  // this is exactly the same `boards`/`connected` state Dashboard/Board
+  // Control already render from.
+  const [alarmSince, setAlarmSince] = useState<Record<string, number>>({});
+  const [acknowledged, setAcknowledged] = useState<Set<string>>(new Set());
+
+  useEffect(() => {
+    const ids = new Set<string>();
+    if (!connected) ids.add("bus-disconnected");
+    for (const b of boards) if (b.status === "offline" && b.id !== DEMO_BOARD_ID) ids.add(`offline:${b.id}`);
+
+    setAlarmSince(prev => {
+      let changed = false;
+      const next = { ...prev };
+      for (const id of ids) if (!(id in next)) { next[id] = Date.now(); changed = true; }
+      for (const id of Object.keys(next)) if (!ids.has(id)) { delete next[id]; changed = true; }
+      return changed ? next : prev;
+    });
+    setAcknowledged(prev => {
+      let changed = false;
+      const next = new Set(prev);
+      for (const id of next) if (!ids.has(id)) { next.delete(id); changed = true; }
+      return changed ? next : prev;
+    });
+  }, [boards, connected]);
+
+  const alarms = useMemo<AlarmEntry[]>(() => {
+    const list: AlarmEntry[] = [];
+    if (!connected) {
+      list.push({ id: "bus-disconnected", severity: "warning", message: "CAN bus not connected", since: alarmSince["bus-disconnected"] ?? Date.now() });
+    }
+    for (const b of boards) {
+      if (b.status === "offline" && b.id !== DEMO_BOARD_ID) {
+        const id = `offline:${b.id}`;
+        list.push({ id, severity: "critical", message: `${b.id} is offline`, since: alarmSince[id] ?? Date.now() });
+      }
+    }
+    return list.sort((a, b) => b.since - a.since);
+  }, [boards, connected, alarmSince]);
+
+  const acknowledgeAlarm = useCallback((id: string) => {
+    setAcknowledged(prev => new Set(prev).add(id));
+  }, []);
+
   return (
     <BoardContext.Provider value={{
       boards, selectedBoardId, selectBoard, toggleOutput, writeOutputs, refreshBoards,
       connected, isDemo, logs, clearLogs, getConfig, updateConfig,
       addTimerPreset, removeTimerPreset, runAutoTimer, stopAutoTimer, runningTimers,
       addInputRule, removeInputRule, toggleInputRule,
+      alarms, acknowledgedAlarmIds: Array.from(acknowledged), acknowledgeAlarm,
     }}>
       {children}
     </BoardContext.Provider>

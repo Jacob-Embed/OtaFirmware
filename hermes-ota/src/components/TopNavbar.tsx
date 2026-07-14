@@ -10,9 +10,10 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
-import { Bell, LogOut, Wifi } from "lucide-react";
+import { Bell, LogOut, ShieldAlert, Wifi } from "lucide-react";
 import { ThemeToggle } from "@/components/ThemeToggle";
 import { useHermes } from "@/contexts/HermesContext";
+import { useBoards } from "@/contexts/BoardContext";
 import { toast } from "sonner";
 
 function initials(username: string) {
@@ -21,6 +22,8 @@ function initials(username: string) {
 
 export function TopNavbar() {
   const { user, logout } = useHermes();
+  const { alarms, acknowledgedAlarmIds } = useBoards();
+  const activeAlarms = alarms.filter((a) => !acknowledgedAlarmIds.includes(a.id));
   const navigate = useNavigate();
 
   const onLogout = async () => {
@@ -45,10 +48,40 @@ export function TopNavbar() {
       </div>
       <div className="flex items-center gap-3">
         <ThemeToggle />
-        <button className="relative p-2 rounded-md hover:bg-accent transition-colors">
-          <Bell className="h-4 w-4 text-muted-foreground" />
-          <span className="absolute top-1 right-1 h-2 w-2 rounded-full bg-primary animate-pulse-glow" />
-        </button>
+        <DropdownMenu>
+          <DropdownMenuTrigger asChild>
+            <button className="relative p-2 rounded-md hover:bg-accent transition-colors">
+              <Bell className="h-4 w-4 text-muted-foreground" />
+              {activeAlarms.length > 0 && (
+                <span className="absolute top-1 right-1 h-2 w-2 rounded-full bg-destructive animate-pulse" />
+              )}
+            </button>
+          </DropdownMenuTrigger>
+          <DropdownMenuContent align="end" className="w-72">
+            <DropdownMenuLabel>{activeAlarms.length > 0 ? `${activeAlarms.length} active alarm${activeAlarms.length === 1 ? "" : "s"}` : "Alarms"}</DropdownMenuLabel>
+            <DropdownMenuSeparator />
+            {activeAlarms.length === 0 ? (
+              <div className="px-2 py-3 text-xs text-muted-foreground text-center">No active alarms</div>
+            ) : (
+              activeAlarms.slice(0, 5).map((a) => (
+                <DropdownMenuItem key={a.id} onClick={() => navigate("/alarms")} className="gap-2 items-start">
+                  <ShieldAlert className={`h-4 w-4 mt-0.5 shrink-0 ${a.severity === "critical" ? "text-destructive" : "text-amber-600"}`} />
+                  <span className="text-xs">{a.message}</span>
+                </DropdownMenuItem>
+              ))
+            )}
+            <DropdownMenuSeparator />
+            <DropdownMenuItem onClick={() => navigate("/alarms")} className="justify-center text-xs font-medium">
+              View all alarms
+            </DropdownMenuItem>
+          </DropdownMenuContent>
+        </DropdownMenu>
+        {user && (
+          <div className="hidden sm:flex flex-col items-end leading-tight">
+            <span className="text-xs font-medium">{user.username}</span>
+            <span className="text-[10px] text-muted-foreground">{user.role}</span>
+          </div>
+        )}
         <DropdownMenu>
           <DropdownMenuTrigger asChild>
             <button>
@@ -60,7 +93,10 @@ export function TopNavbar() {
             </button>
           </DropdownMenuTrigger>
           <DropdownMenuContent align="end">
-            <DropdownMenuLabel>{user?.username ?? "Not signed in"}</DropdownMenuLabel>
+            <DropdownMenuLabel>
+              <div>{user?.username ?? "Not signed in"}</div>
+              {user?.role && <div className="text-xs font-normal text-muted-foreground">{user.role}</div>}
+            </DropdownMenuLabel>
             <DropdownMenuSeparator />
             <DropdownMenuItem onClick={onLogout} className="gap-2 text-red-500">
               <LogOut className="h-4 w-4" /> Log out

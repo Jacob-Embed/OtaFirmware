@@ -1,358 +1,292 @@
-import { useState, useEffect, useMemo, useRef } from "react";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { useNavigate } from "react-router-dom";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Server, Wifi, Activity, ArrowUpRight, ArrowDownLeft, Plug, Radio } from "lucide-react";
-import { Area, AreaChart, BarChart, Bar, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis, Legend, Cell } from "recharts";
+import { Input } from "@/components/ui/input";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { Play, Square, Wifi, WifiOff } from "lucide-react";
 import { useTcpStream } from "@/hooks/useTcpStream";
 import { useBoards } from "@/contexts/BoardContext";
+import { formatEndpoint } from "@/contexts/TcpContext";
 
-interface ActivityItem {
-  id: number;
-  direction: "send" | "receive";
-  message: string;
-  time: string;
+/**
+ * Fleet Dashboard — per SRS §6.2 (UI-F-08..12) in spirit, but tiled from the
+ * REAL, dynamically-sized fleet (whatever's actually in BoardContext) rather
+ * than a static 1..100 roster — with only a handful of real boards, 100
+ * mostly-empty placeholder tiles is noise, not signal. A "Node N" board
+ * shows its real per-channel (J11/J12/J5/J7) sequencer state, discovered
+ * from live CAN traffic the same way SequenceControl.tsx/BoardControl.tsx
+ * do; any other board (e.g. the temporary Demo Board, or a Hermes/MQTT
+ * board) shows its real digital inputs instead, since it has no sequencer.
+ */
+
+const CAN_TX_BASE = 0x200;
+const CAN_RX_BASE = 0x180;
+const CAN_RX_MAX = 0x1e4;
+const INPUT_RX_BASE = 0x280;
+const INPUT_RX_MAX = 0x2e4;
+const CMD_WRITE = 0x01;
+const CMD_READ_RESPONSE = 0x03;
+const CMD_EVENT = 0x04;
+const REG_SEQ_CMD = 0x01;
+const REG_FLAG = 0x02;
+const ONLINE_WINDOW_MS = 800; // SRS UI-F-09
+
+const CHANNELS: { id: number; label: string }[] = [
+  { id: 0, label: "J11" },
+  { id: 1, label: "J12" },
+  { id: 2, label: "J5" },
+  { id: 3, label: "J7" },
+];
+
+interface ChannelState {
+  running: boolean;
+  flag: number; // 0=OK, 1=YB fault, 2=mid-abort
 }
 
-let actCounter = 0;
+interface NodeState {
+  channels: Map<number, ChannelState>;
+  lastSeen: number;
+}
+
+const blankChannel = (): ChannelState => ({ running: false, flag: 0 });
+
+function buildSeqFrame(nodeId: number, channel: number, valueLow: number): string {
+  const id = (CAN_TX_BASE + nodeId).toString(16).toUpperCase().padStart(3, "0");
+  const bytes = [channel & 0xff, REG_SEQ_CMD, CMD_WRITE, 0x00, valueLow & 0xff, 0x00, 0x00, 0x00];
+  const data = bytes.map((b) => b.toString(16).toUpperCase().padStart(2, "0")).join("");
+  return `${id}#${data}\n`;
+}
+
+function nodeIdOf(boardId: string): number | null {
+  const m = /^Node (\d+)$/.exec(boardId);
+  return m ? parseInt(m[1], 10) : null;
+}
+
+type StateFilter = "all" | "running" | "fault" | "offline" | "idle";
+type TileState = "unknown" | "offline" | "idle" | "running" | "fault";
+
+function aggregateState(node: NodeState | undefined, now: number): TileState {
+  if (!node) return "unknown";
+  if (now - node.lastSeen > ONLINE_WINDOW_MS) return "offline";
+  const list = [...node.channels.values()];
+  if (list.some((c) => c.flag !== 0)) return "fault";
+  if (list.some((c) => c.running)) return "running";
+  return "idle";
+}
 
 export default function Dashboard() {
-  const [activity, setActivity] = useState<ActivityItem[]>([]);
-  const [ioFilter, setIoFilter] = useState<"both" | "outputs" | "inputs">("both");
-
-  const { feed, status, activeEndpoint } = useTcpStream();
-  const { boards, selectedBoardId, getConfig } = useBoards();
+  const navigate = useNavigate();
+  const { feed, status, activeEndpoint, sendMessage } = useTcpStream();
+  const { boards, selectBoard, getConfig } = useBoards();
 
   const isConnected = !!activeEndpoint && (status.includes("Streaming") || status.includes("BRIDGE_CONNECTED") || status.includes("ACTIVE"));
 
-  // Tick every second for live chart sliding
-  const [tick, setTick] = useState(0);
+  const [nodeStates, setNodeStates] = useState<Map<number, NodeState>>(new Map());
+  const lastProcessedTsRef = useRef(0);
+
   useEffect(() => {
-    const id = setInterval(() => setTick(t => t + 1), 1000);
+    if (feed.length === 0) return;
+    let maxTs = lastProcessedTsRef.current;
+    const seenAt = new Map<number, number>();
+    const chUpdates: { node: number; ch: number; reg: number; value: number }[] = [];
+
+    for (const f of feed) {
+      if (f.type !== "rx") continue;
+      const frameTs = new Date(f.timestamp).getTime() || 0;
+      if (frameTs <= lastProcessedTsRef.current) continue;
+      if (frameTs > maxTs) maxTs = frameTs;
+
+      let text = f.message;
+      if (f.raw) {
+        const bytes: number[] = [];
+        for (let k = 0; k < f.raw.length; k += 2) bytes.push(parseInt(f.raw.slice(k, k + 2), 16));
+        text = new TextDecoder("utf-8", { fatal: false }).decode(new Uint8Array(bytes));
+      }
+      for (const line of text.split(/[\r\n]+/).filter((l) => l.trim())) {
+        const h = line.indexOf("#");
+        if (h === -1) continue;
+        const canId = parseInt(line.slice(0, h).trim(), 16);
+        if (Number.isNaN(canId)) continue;
+
+        let node: number | null = null;
+        if (canId >= CAN_RX_BASE + 1 && canId <= CAN_RX_MAX) node = canId - CAN_RX_BASE;
+        else if (canId >= INPUT_RX_BASE + 1 && canId <= INPUT_RX_MAX) node = canId - INPUT_RX_BASE;
+        if (node === null) continue;
+        const prev = seenAt.get(node);
+        if (prev === undefined || frameTs > prev) seenAt.set(node, frameTs);
+
+        if (canId < CAN_RX_BASE + 1 || canId > CAN_RX_MAX) continue;
+        const dataStr = line.slice(h + 1).trim();
+        const dataBytes: number[] = [];
+        for (let k = 0; k + 1 < dataStr.length && dataBytes.length < 8; k += 2) dataBytes.push(parseInt(dataStr.slice(k, k + 2), 16));
+        if (dataBytes.length < 5) continue;
+        const cmd = dataBytes[2];
+        if (cmd !== CMD_EVENT && cmd !== CMD_READ_RESPONSE) continue;
+        if (cmd === CMD_EVENT) chUpdates.push({ node, ch: dataBytes[0], reg: dataBytes[1], value: (dataBytes[3] << 8) | dataBytes[4] });
+      }
+    }
+    lastProcessedTsRef.current = maxTs;
+    if (seenAt.size === 0 && chUpdates.length === 0) return;
+
+    setNodeStates((prev) => {
+      const next = new Map(prev);
+      for (const [node, ts] of seenAt) {
+        const existing = next.get(node) ?? { channels: new Map<number, ChannelState>(), lastSeen: ts };
+        next.set(node, { ...existing, lastSeen: Math.max(existing.lastSeen, ts) });
+      }
+      for (const u of chUpdates) {
+        const existing = next.get(u.node) ?? { channels: new Map<number, ChannelState>(), lastSeen: Date.now() };
+        const channels = new Map(existing.channels);
+        const cs = { ...(channels.get(u.ch) ?? blankChannel()) };
+        if (u.reg === REG_SEQ_CMD) cs.running = u.value === 1;
+        else if (u.reg === REG_FLAG) cs.flag = u.value;
+        channels.set(u.ch, cs);
+        next.set(u.node, { ...existing, channels });
+      }
+      return next;
+    });
+  }, [feed]);
+
+  // 1 Hz tick so "offline after ONLINE_WINDOW_MS" recomputes as time passes.
+  const [, forceTick] = useState(0);
+  useEffect(() => {
+    const id = setInterval(() => forceTick((t) => t + 1), 500);
     return () => clearInterval(id);
   }, []);
 
-  // Sync Global Stream Messages to Local Activity Feed
-  useEffect(() => {
-    if (feed.length > 0) {
-      const latest = feed[feed.length - 1];
-      // Decode raw hex to readable text
-      let msg = latest.message.trim();
-      if (latest.raw) {
-        const bytes: number[] = [];
-        for (let i = 0; i < latest.raw.length; i += 2) bytes.push(parseInt(latest.raw.slice(i, i + 2), 16));
-        try { msg = new TextDecoder('utf-8', { fatal: false }).decode(new Uint8Array(bytes)).trim(); } catch { /* keep raw */ }
-      }
-      setActivity(prev => [
-        {
-          id: actCounter++,
-          direction: latest.type === 'tx' ? "send" : "receive",
-          message: msg,
-          time: new Date(latest.timestamp).toLocaleTimeString([], { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' })
-        },
-        ...prev.slice(0, 29)
-      ]);
-    }
-  }, [feed]);
+  const [search, setSearch] = useState("");
+  const [stateFilter, setStateFilter] = useState<StateFilter>("all");
+  const now = Date.now();
 
-  const { rxCount, txCount, rxFps, txFps } = useTcpStream();
+  // A tile's state: real sequencer state for a CAN node, or just
+  // online/offline (bucketed as idle/offline) for anything else.
+  const tileState = (b: { id: string; status: "online" | "offline" }): TileState => {
+    const n = nodeIdOf(b.id);
+    if (n !== null) return aggregateState(nodeStates.get(n), now);
+    return b.status === "online" ? "idle" : "offline";
+  };
 
-  // Real-time traffic chart: RX and TX packets per second over last 30 seconds
-  const trafficData = useMemo(() => {
-    const WINDOW = 30;
-    const nowSec = Math.floor(Date.now() / 1000);
-    const rows: { time: string; rx: number; tx: number }[] = [];
+  const onlineCount = boards.filter((b) => tileState(b) !== "offline" && tileState(b) !== "unknown").length;
 
-    for (let i = WINDOW - 1; i >= 0; i--) {
-      const tSec = nowSec - i;
-      const time = new Date(tSec * 1000).toLocaleTimeString([], { hour12: false, minute: '2-digit', second: '2-digit' });
-      let rx = 0;
-      let tx = 0;
-      for (const f of feed) {
-        const fSec = Math.floor(new Date(f.timestamp).getTime() / 1000);
-        if (fSec === tSec) {
-          if (f.type === 'rx') rx++;
-          else tx++;
-        }
-      }
-      rows.push({ time, rx, tx });
-    }
-    return rows;
+  const visibleBoards = useMemo(() => {
+    return boards.filter((b) => {
+      const label = getConfig(b.id).boardName || b.id;
+      if (search && !label.toLowerCase().includes(search.trim().toLowerCase()) && !b.id.toLowerCase().includes(search.trim().toLowerCase())) return false;
+      if (stateFilter === "all") return true;
+      return tileState(b) === stateFilter;
+    });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [feed, tick]);
+  }, [boards, search, stateFilter, nodeStates, now, getConfig]);
 
-  // Real-time server data graph: RX bytes per second over last 30 seconds
-  const board = boards.find(b => b.id === selectedBoardId);
-  const boardCfg = board ? getConfig(board.id) : null;
+  const knownNodeIds = useMemo(() => {
+    const ids = boards.map((b) => nodeIdOf(b.id)).filter((n): n is number => n !== null);
+    return [...new Set(ids)];
+  }, [boards]);
 
-  // I/O history — record board state every tick for graph
-  const ioHistoryRef = useRef<Record<string, number | string>[]>([]);
-  useEffect(() => {
-    if (!board) return;
-    const point: Record<string, number | string> = {
-      time: new Date().toLocaleTimeString([], { hour12: false, minute: '2-digit', second: '2-digit' }),
-    };
-    if (ioFilter === "both" || ioFilter === "inputs") {
-      board.inputs.forEach((v, i) => {
-        point[boardCfg?.inputNames[i] || `DI${i+1}`] = v ? 1 : 0;
-      });
-    }
-    if (ioFilter === "both" || ioFilter === "outputs") {
-      board.outputs.forEach((v, i) => {
-        point[boardCfg?.outputNames[i] || `DO${i+1}`] = v ? 1 : 0;
-      });
-    }
-    ioHistoryRef.current = [...ioHistoryRef.current.slice(-59), point];
-  }, [tick, board, ioFilter, boardCfg]);
+  const startAll = () => { for (const n of knownNodeIds) for (const ch of CHANNELS) sendMessage(buildSeqFrame(n, ch.id, 1)); };
+  const stopAll = () => { for (const n of knownNodeIds) for (const ch of CHANNELS) sendMessage(buildSeqFrame(n, ch.id, 0)); };
+
+  const openBoard = (id: string) => { selectBoard(id); navigate("/board-control"); };
 
   return (
-    <div className="space-y-6">
-      <div className="flex justify-between items-end">
+    <div className="space-y-4">
+      <div className="flex justify-between items-center flex-wrap gap-2">
         <div>
-          <h1 className="text-2xl font-bold tracking-tight">Live Dashboard</h1>
-          <p className="text-muted-foreground text-sm">Real-time CAN bus monitoring</p>
+          <h1 className="text-2xl font-bold tracking-tight">Fleet Dashboard</h1>
+          <p className="text-muted-foreground text-sm">{onlineCount}/{boards.length} online</p>
         </div>
-        <Badge variant="outline" className={`text-[10px] font-mono ${isConnected ? "border-success/30 text-success bg-success/5" : "border-destructive/30 text-destructive bg-destructive/5"}`}>
-          <span className={`inline-block h-1.5 w-1.5 rounded-full mr-1.5 ${isConnected ? "bg-success animate-pulse" : "bg-destructive"}`} />
-          {isConnected ? status : "Disconnected"}
+        <Badge
+          variant="outline"
+          className={`text-[10px] font-mono ${isConnected ? "border-success/30 text-success bg-success/5" : "border-destructive/30 text-destructive bg-destructive/5"}`}
+        >
+          {isConnected ? <Wifi className="mr-1 h-3 w-3" /> : <WifiOff className="mr-1 h-3 w-3" />}
+          {isConnected ? formatEndpoint(activeEndpoint) || "CAN connected" : "Disconnected"}
         </Badge>
       </div>
 
-      {/* Live KPI Cards */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-        <Card className="glass-card">
-          <CardContent className="p-5">
-            <div className="flex items-center justify-between">
-              <div>
-                <p className="text-sm text-muted-foreground">Connection</p>
-                <p className="text-2xl font-bold mt-1">{isConnected ? "Online" : "Offline"}</p>
-                <p className={`text-xs mt-1 ${isConnected ? "text-success" : "text-destructive"}`}>
-                  {isConnected ? `${activeEndpoint!.ip}:${activeEndpoint!.port}` : "No endpoint"}
-                </p>
-              </div>
-              <div className={`h-10 w-10 rounded-lg flex items-center justify-center ${isConnected ? "bg-success/10" : "bg-destructive/10"}`}>
-                <Wifi className={`h-5 w-5 ${isConnected ? "text-success" : "text-destructive"}`} />
-              </div>
-            </div>
-          </CardContent>
-        </Card>
-
-        <Card className="glass-card">
-          <CardContent className="p-5">
-            <div className="flex items-center justify-between">
-              <div>
-                <p className="text-sm text-muted-foreground">RX Packets</p>
-                <p className="text-2xl font-bold mt-1">{rxCount}</p>
-                <p className="text-xs text-blue-400 mt-1">Received  <span className="text-green-400 font-mono">{rxFps} fps</span></p>
-              </div>
-              <div className="h-10 w-10 rounded-lg bg-blue-500/10 flex items-center justify-center">
-                <ArrowDownLeft className="h-5 w-5 text-blue-400" />
-              </div>
-            </div>
-          </CardContent>
-        </Card>
-
-        <Card className="glass-card">
-          <CardContent className="p-5">
-            <div className="flex items-center justify-between">
-              <div>
-                <p className="text-sm text-muted-foreground">TX Packets</p>
-                <p className="text-2xl font-bold mt-1">{txCount}</p>
-                <p className="text-xs text-orange-400 mt-1">Transmitted  <span className="text-green-400 font-mono">{txFps} fps</span></p>
-              </div>
-              <div className="h-10 w-10 rounded-lg bg-orange-500/10 flex items-center justify-center">
-                <ArrowUpRight className="h-5 w-5 text-orange-400" />
-              </div>
-            </div>
-          </CardContent>
-        </Card>
-
-        <Card className="glass-card">
-          <CardContent className="p-5">
-            <div className="flex items-center justify-between">
-              <div>
-                <p className="text-sm text-muted-foreground">Protocol</p>
-                <p className="text-2xl font-bold mt-1 uppercase">{activeEndpoint?.protocol ?? "—"}</p>
-                <p className="text-xs text-muted-foreground mt-1">{isConnected ? "Active" : "Idle"}</p>
-              </div>
-              <div className="h-10 w-10 rounded-lg bg-primary/10 flex items-center justify-center">
-                <Radio className="h-5 w-5 text-primary" />
-              </div>
-            </div>
-          </CardContent>
-        </Card>
+      <div className="flex items-center gap-2 flex-wrap">
+        <Input
+          value={search}
+          onChange={(e) => setSearch(e.target.value)}
+          placeholder="Search board..."
+          className="h-9 w-48"
+        />
+        <Select value={stateFilter} onValueChange={(v) => setStateFilter(v as StateFilter)}>
+          <SelectTrigger className="h-9 w-36"><SelectValue /></SelectTrigger>
+          <SelectContent>
+            <SelectItem value="all">All states</SelectItem>
+            <SelectItem value="running">Running</SelectItem>
+            <SelectItem value="fault">Fault</SelectItem>
+            <SelectItem value="idle">Idle</SelectItem>
+            <SelectItem value="offline">Offline</SelectItem>
+          </SelectContent>
+        </Select>
+        <div className="ml-auto flex gap-2">
+          <Button size="sm" className="bg-slate-900 hover:bg-slate-800 text-white dark:bg-slate-100 dark:hover:bg-slate-200 dark:text-slate-900" onClick={startAll} disabled={knownNodeIds.length === 0}>
+            <Play className="mr-1.5 h-3.5 w-3.5" /> Start All
+          </Button>
+          <Button size="sm" variant="destructive" onClick={stopAll} disabled={knownNodeIds.length === 0}>
+            <Square className="mr-1.5 h-3.5 w-3.5" /> Stop All
+          </Button>
+        </div>
       </div>
 
-      {/* Charts row */}
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-        <Card className="glass-card">
-          <CardHeader>
-            <div className="flex items-center justify-between">
-              <CardTitle className="text-base">Live Traffic (packets/sec)</CardTitle>
-              <Badge variant="outline" className="text-[9px] opacity-60">30s window</Badge>
-            </div>
-          </CardHeader>
-          <CardContent>
-            <div className="h-[250px]">
-              <ResponsiveContainer width="100%" height="100%">
-                <AreaChart data={trafficData}>
-                  <defs>
-                    <linearGradient id="rxGrad" x1="0" y1="0" x2="0" y2="1">
-                      <stop offset="5%" stopColor="hsl(217, 91%, 60%)" stopOpacity={0.3} />
-                      <stop offset="95%" stopColor="hsl(217, 91%, 60%)" stopOpacity={0} />
-                    </linearGradient>
-                    <linearGradient id="txGrad" x1="0" y1="0" x2="0" y2="1">
-                      <stop offset="5%" stopColor="hsl(25, 95%, 53%)" stopOpacity={0.3} />
-                      <stop offset="95%" stopColor="hsl(25, 95%, 53%)" stopOpacity={0} />
-                    </linearGradient>
-                  </defs>
-                  <CartesianGrid strokeDasharray="3 3" stroke="hsl(var(--border))" />
-                  <XAxis dataKey="time" tick={{ fontSize: 10 }} stroke="hsl(var(--muted-foreground))" interval="preserveStartEnd" minTickGap={40} />
-                  <YAxis tick={{ fontSize: 10 }} stroke="hsl(var(--muted-foreground))" allowDecimals={false} />
-                  <Tooltip contentStyle={{ backgroundColor: "hsl(var(--card))", border: "1px solid hsl(var(--border))", borderRadius: "8px", fontSize: 12 }} />
-                  <Legend wrapperStyle={{ fontSize: 10 }} />
-                  <Area type="monotone" dataKey="rx" stroke="hsl(217, 91%, 60%)" fill="url(#rxGrad)" strokeWidth={2} name="RX" />
-                  <Area type="monotone" dataKey="tx" stroke="hsl(25, 95%, 53%)" fill="url(#txGrad)" strokeWidth={2} name="TX" />
-                </AreaChart>
-              </ResponsiveContainer>
-            </div>
-          </CardContent>
-        </Card>
+      {boards.length === 0 ? (
+        <div className="text-center py-16 text-muted-foreground">No boards discovered yet — connect on the Connect page.</div>
+      ) : (
+        <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 gap-3">
+          {visibleBoards.map((b) => {
+            const n = nodeIdOf(b.id);
+            const ns = n !== null ? nodeStates.get(n) : undefined;
+            const state = tileState(b);
+            const label = getConfig(b.id).boardName || b.id;
+            const bg =
+              state === "running" ? "bg-blue-500/10 border-blue-500/30 hover:bg-blue-500/20" :
+              state === "fault" ? "bg-amber-500/10 border-amber-500/30 hover:bg-amber-500/20" :
+              state === "idle" ? "bg-card border-border hover:bg-accent/30" :
+              "bg-muted/40 border-border/40";
+            const dotColor =
+              state === "running" ? "bg-blue-500" :
+              state === "fault" ? "bg-amber-500" :
+              state === "idle" ? "bg-success" : "bg-muted-foreground/40";
+            const faultChannels = ns ? [...ns.channels.entries()].filter(([, c]) => c.flag !== 0).map(([ch]) => ch) : [];
 
-        <Card className="glass-card">
-          <CardHeader>
-            <div className="flex items-center justify-between">
-              <CardTitle className="text-base">I/O Live Graph</CardTitle>
-              <div className="flex gap-1">
-                {(["both","outputs","inputs"] as const).map(f => (
-                  <Button key={f} variant={ioFilter === f ? "default" : "outline"} size="sm"
-                    className={`h-6 text-[9px] px-2 ${ioFilter === f ? "bg-primary" : ""}`}
-                    onClick={() => { setIoFilter(f); ioHistoryRef.current = []; }}>
-                    {f === "both" ? "All" : f === "outputs" ? "Outputs" : "Inputs"}
-                  </Button>
-                ))}
-              </div>
-            </div>
-          </CardHeader>
-          <CardContent>
-            <div className="h-[250px]">
-              {!board ? (
-                <div className="h-full flex items-center justify-center text-muted-foreground/50 italic text-sm">Connect a board to see I/O graph</div>
-              ) : ioHistoryRef.current.length < 2 ? (
-                <div className="h-full flex items-center justify-center text-muted-foreground/50 italic text-sm">Collecting data...</div>
-              ) : (
-                <ResponsiveContainer width="100%" height="100%">
-                  <AreaChart data={ioHistoryRef.current}>
-                    <defs>
-                      <linearGradient id="outGrad" x1="0" y1="0" x2="0" y2="1">
-                        <stop offset="5%" stopColor="hsl(25, 95%, 53%)" stopOpacity={0.3} />
-                        <stop offset="95%" stopColor="hsl(25, 95%, 53%)" stopOpacity={0} />
-                      </linearGradient>
-                      {[0,1,2,3].map(i => (
-                        <linearGradient key={i} id={`inGrad${i}`} x1="0" y1="0" x2="0" y2="1">
-                          <stop offset="5%" stopColor={["#22c55e","#10b981","#14b8a6","#06b6d4"][i]} stopOpacity={0.2} />
-                          <stop offset="95%" stopColor={["#22c55e","#10b981","#14b8a6","#06b6d4"][i]} stopOpacity={0} />
-                        </linearGradient>
-                      ))}
-                    </defs>
-                    <CartesianGrid strokeDasharray="3 3" stroke="hsl(var(--border))" />
-                    <XAxis dataKey="time" tick={{ fontSize: 9 }} stroke="hsl(var(--muted-foreground))" interval="preserveStartEnd" minTickGap={40} />
-                    <YAxis tick={{ fontSize: 10 }} stroke="hsl(var(--muted-foreground))" domain={[0, 1]} ticks={[0, 1]}
-                      tickFormatter={(v: number) => v === 1 ? "ON/HIGH" : "OFF/LOW"} width={50}
-                    />
-                    <Tooltip contentStyle={{ backgroundColor: "hsl(var(--card))", border: "1px solid hsl(var(--border))", borderRadius: "8px", fontSize: 10 }}
-                      formatter={(v: number, name: string) => {
-                        const isInput = name.startsWith("DI") || (boardCfg?.inputNames || []).includes(name);
-                        return v === 1 ? (isInput ? "HIGH" : "ON") : (isInput ? "LOW" : "OFF");
-                      }} />
-                    <Legend wrapperStyle={{ fontSize: 8 }} />
-                    {(ioFilter === "both" || ioFilter === "outputs") && board.outputs.map((_, i) => {
-                      const colors = ["#f97316","#fb923c","#fbbf24","#facc15","#a3e635","#4ade80","#22d3ee","#60a5fa","#818cf8","#a78bfa","#c084fc","#e879f9","#f472b6","#fb7185","#ef4444"];
-                      return <Area key={`o${i}`} type="stepAfter" dataKey={boardCfg?.outputNames[i] || `DO${i+1}`}
-                        stroke={colors[i]} fill="transparent" strokeWidth={1.5} isAnimationActive={false} />;
-                    })}
-                    {(ioFilter === "both" || ioFilter === "inputs") && board.inputs.map((_, i) => (
-                      <Area key={`i${i}`} type="stepAfter" dataKey={boardCfg?.inputNames[i] || `DI${i+1}`}
-                        stroke={["#22c55e","#10b981","#14b8a6","#06b6d4"][i]} fill={`url(#inGrad${i})`}
-                        strokeWidth={2} isAnimationActive={false} />
-                    ))}
-                  </AreaChart>
-                </ResponsiveContainer>
-              )}
-            </div>
-          </CardContent>
-        </Card>
-      </div>
-
-      {/* Bottom row: connected servers + live activity */}
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-        <Card className="glass-card">
-          <CardHeader><CardTitle className="text-base flex items-center gap-2"><Server className="h-4 w-4 text-primary" /> Connected Servers</CardTitle></CardHeader>
-          <CardContent>
-            {!isConnected ? (
-              <div className="flex flex-col items-center justify-center py-8 text-center space-y-2">
-                <Plug className="h-8 w-8 text-muted-foreground/30" />
-                <p className="text-sm text-muted-foreground">No servers connected</p>
-                <p className="text-xs text-muted-foreground/60">Go to Connect page to add an endpoint</p>
-              </div>
-            ) : (
-              <div className="space-y-3">
-                <div className="flex items-center justify-between py-3 px-3 rounded-lg bg-success/5 border border-success/10">
-                  <div className="flex items-center gap-3">
-                    <span className="h-2.5 w-2.5 rounded-full bg-success animate-pulse" />
-                    <div>
-                      <p className="text-sm font-mono font-medium">{activeEndpoint!.ip}:{activeEndpoint!.port}</p>
-                      <p className="text-[10px] text-muted-foreground uppercase">{activeEndpoint!.protocol} &middot; {status}</p>
-                    </div>
-                  </div>
-                  <Badge variant="outline" className="border-success/30 text-success text-[10px]">Active</Badge>
+            return (
+              <button
+                key={b.id}
+                onClick={() => openBoard(b.id)}
+                title={label}
+                className={`text-left p-5 rounded-xl border transition-colors ${bg}`}
+              >
+                <div className="flex items-center justify-between mb-3">
+                  <span className="text-base font-bold font-mono truncate">{label}</span>
+                  <span className={`h-3 w-3 rounded-full shrink-0 ml-2 ${dotColor}`} />
                 </div>
-              </div>
-            )}
-          </CardContent>
-        </Card>
-
-        <Card className="glass-card">
-          <CardHeader>
-            <div className="flex items-center justify-between">
-              <CardTitle className="text-base flex items-center gap-2">
-                <Activity className="h-4 w-4 text-blue-400" /> Live Activity
-              </CardTitle>
-              <Badge variant="outline" className="text-[9px] opacity-60">{activity.length} events</Badge>
-            </div>
-          </CardHeader>
-          <CardContent>
-            <div className="space-y-1 max-h-[220px] overflow-y-auto">
-              {activity.length === 0 ? (
-                <p className="text-sm text-muted-foreground/50 italic py-8 text-center">No activity yet</p>
-              ) : (
-                activity.map(a => (
-                  <div key={a.id} className="flex items-center gap-3 py-2 px-2 rounded-md hover:bg-accent/30 transition-colors border-b border-border/20 last:border-0">
-                    <div className={`h-6 w-6 rounded-md flex items-center justify-center shrink-0 ${
-                      a.direction === "send" ? "bg-orange-500/10" : "bg-blue-500/10"
-                    }`}>
-                      {a.direction === "send" ? (
-                        <ArrowUpRight className="h-3.5 w-3.5 text-orange-400" />
-                      ) : (
-                        <ArrowDownLeft className="h-3.5 w-3.5 text-blue-400" />
-                      )}
-                    </div>
-                    <div className="flex-1 min-w-0">
-                      <p className="text-xs font-mono truncate text-foreground/80">{a.message}</p>
-                    </div>
-                    <Badge variant="outline" className={`text-[9px] shrink-0 ${
-                      a.direction === "send" ? "text-orange-400 border-orange-400/20" : "text-blue-400 border-blue-400/20"
-                    }`}>
-                      {a.direction === "send" ? "TX" : "RX"}
-                    </Badge>
-                    <span className="text-[10px] text-muted-foreground font-mono shrink-0 w-16 text-right">{a.time}</span>
-                  </div>
-                ))
-              )}
-            </div>
-          </CardContent>
-        </Card>
-      </div>
+                <div className="flex gap-2">
+                  {n !== null ? (
+                    CHANNELS.map((ch) => {
+                      const cs = ns?.channels.get(ch.id);
+                      const c = !ns || now - ns.lastSeen > ONLINE_WINDOW_MS ? "bg-muted-foreground/30" :
+                        cs?.flag ? "bg-amber-500" : cs?.running ? "bg-blue-500" : "bg-success";
+                      return <span key={ch.id} className={`h-2.5 w-2.5 rounded-full ${c}`} />;
+                    })
+                  ) : (
+                    b.inputs.map((v, i) => (
+                      <span key={i} className={`h-2.5 w-2.5 rounded-full ${v ? "bg-success" : "bg-muted-foreground/30"}`} />
+                    ))
+                  )}
+                </div>
+                {faultChannels.length > 0 && (
+                  <p className="text-xs text-amber-500 font-mono mt-2">
+                    {faultChannels.map((ch) => `F${ch + 1}`).join(" ")}
+                  </p>
+                )}
+              </button>
+            );
+          })}
+        </div>
+      )}
     </div>
   );
 }

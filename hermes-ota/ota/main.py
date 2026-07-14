@@ -26,6 +26,7 @@ import paho.mqtt.client as mqtt
 from fastapi import Depends, FastAPI, File, HTTPException, Query, Request, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from . import db
@@ -647,8 +648,8 @@ async def auth_signup(req: SignupReq):
     if db.get_user_by_username(username) is not None:
         raise HTTPException(409, "username already taken")
     row = db.create_user(username, hash_password(req.password))
-    token = create_access_token(row["id"], row["username"])
-    return {"token": token, "user": {"id": row["id"], "username": row["username"]}}
+    token = create_access_token(row["id"], row["username"], row["role"])
+    return {"token": token, "user": {"id": row["id"], "username": row["username"], "role": row["role"]}}
 
 
 @app.post("/auth/login")
@@ -656,8 +657,8 @@ async def auth_login(req: LoginReq):
     row = db.get_user_by_username(req.username.strip())
     if row is None or not verify_password(req.password, row["password_hash"]):
         raise HTTPException(401, "invalid username or password")
-    token = create_access_token(row["id"], row["username"])
-    return {"token": token, "user": {"id": row["id"], "username": row["username"]}}
+    token = create_access_token(row["id"], row["username"], row["role"])
+    return {"token": token, "user": {"id": row["id"], "username": row["username"], "role": row["role"]}}
 
 
 @app.post("/auth/logout")
@@ -1436,6 +1437,22 @@ async def ws_events(ws: WebSocket, token: Optional[str] = Query(None)):
         log.exception("ws error")
     finally:
         state.ws_clients.discard(ws)
+
+
+# ── Serve the built frontend (single-process deployment: exe / .deb) ──────
+# Registered LAST so it never shadows an API/WS route above. Not present in
+# plain `python -m ota.main` dev mode unless `npm run build` has been run.
+_FRONTEND_DIR = Path(sys._MEIPASS) / "dist" if getattr(sys, "frozen", False) else ROOT.parent / "dist"
+
+if _FRONTEND_DIR.is_dir():
+    app.mount("/assets", StaticFiles(directory=str(_FRONTEND_DIR / "assets")), name="frontend-assets")
+
+    @app.get("/{full_path:path}")
+    async def serve_frontend(full_path: str):
+        candidate = _FRONTEND_DIR / full_path
+        if full_path and candidate.is_file():
+            return FileResponse(candidate)
+        return FileResponse(_FRONTEND_DIR / "index.html")
 
 
 # ── Entrypoint ───────────────────────────────────────────────────────────

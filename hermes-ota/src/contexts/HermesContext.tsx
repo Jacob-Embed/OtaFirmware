@@ -9,11 +9,55 @@ import {
   ReactNode,
 } from "react";
 
-const DEFAULT_API_BASE = "http://127.0.0.1:8100";
-const DEFAULT_WS = "ws://127.0.0.1:8100/ws/events";
+import { API_BASE, WS_BASE } from "@/lib/backend";
+
+const DEFAULT_API_BASE = API_BASE;
+const DEFAULT_WS = `${WS_BASE}/ws/events`;
 
 const LS_KEY = "hermes.config.v1";
 const AUTH_LS_KEY = "hermes.auth.v1";
+const OTA_FILE_LS_KEY = "hermes.otaFile.v1";
+
+// The OTA firmware file (name/bytes/version) needs to survive not just
+// in-app navigation but a full exe close-and-reopen — a fresh page load
+// resets every in-memory context regardless of which one it lived in, so
+// this has to be real localStorage persistence, same as auth/config above.
+// Bytes are base64-encoded since localStorage only stores strings; a
+// firmware image here is tens of KB, well inside the ~5-10MB per-origin quota.
+function bytesToBase64(bytes: Uint8Array): string {
+  let binary = "";
+  for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
+  return btoa(binary);
+}
+
+function base64ToBytes(b64: string): Uint8Array {
+  const binary = atob(b64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+  return bytes;
+}
+
+interface StoredOtaFile {
+  name: string;
+  bytesB64: string;
+  fwMajor: number;
+  fwMinor: number;
+}
+
+function loadOtaFile(): { name: string | null; bytes: Uint8Array | null; fwMajor: number; fwMinor: number } {
+  try {
+    const raw = localStorage.getItem(OTA_FILE_LS_KEY);
+    if (raw) {
+      const parsed: StoredOtaFile = JSON.parse(raw);
+      if (parsed?.name && parsed?.bytesB64) {
+        return { name: parsed.name, bytes: base64ToBytes(parsed.bytesB64), fwMajor: parsed.fwMajor ?? 1, fwMinor: parsed.fwMinor ?? 0 };
+      }
+    }
+  } catch {
+    /* ignore */
+  }
+  return { name: null, bytes: null, fwMajor: 1, fwMinor: 0 };
+}
 
 export type BrokerState = "stopped" | "starting" | "running" | "error";
 export type BulkTransport = "http" | "tcp";
@@ -84,6 +128,7 @@ export interface SerialLinkState {
 export interface AuthUser {
   id: number;
   username: string;
+  role: string;
 }
 
 interface HermesConfig {
@@ -138,6 +183,19 @@ interface HermesContextValue {
   abortOta: (sessionId: string) => Promise<void>;
   startBroker: () => Promise<void>;
   stopBroker: () => Promise<void>;
+
+  // CanOta.tsx's locally-picked firmware file (raw CAN push, separate from
+  // the server-managed firmware library above) — lifted up here instead of
+  // living as local useState on that page, so it survives navigating away
+  // and back (a route change unmounts the page component, which would
+  // otherwise silently drop the loaded file and detected version).
+  otaFileName: string | null;
+  otaFileBytes: Uint8Array | null;
+  otaFwMajor: number;
+  otaFwMinor: number;
+  setOtaFile: (name: string | null, bytes: Uint8Array | null) => void;
+  setOtaFwMajor: (n: number) => void;
+  setOtaFwMinor: (n: number) => void;
 }
 
 const HermesContext = createContext<HermesContextValue | null>(null);
@@ -179,6 +237,31 @@ export function HermesProvider({ children }: { children: ReactNode }) {
 
   const [firmwareLibrary, setFirmwareLibrary] = useState<FirmwareInfo[]>([]);
   const [activeFirmwareName, setActiveFirmwareName] = useState<string | null>(null);
+
+  const [otaFileName, setOtaFileName] = useState<string | null>(() => loadOtaFile().name);
+  const [otaFileBytes, setOtaFileBytes] = useState<Uint8Array | null>(() => loadOtaFile().bytes);
+  const [otaFwMajor, setOtaFwMajor] = useState(() => loadOtaFile().fwMajor);
+  const [otaFwMinor, setOtaFwMinor] = useState(() => loadOtaFile().fwMinor);
+  const setOtaFile = useCallback((name: string | null, bytes: Uint8Array | null) => {
+    setOtaFileName(name);
+    setOtaFileBytes(bytes);
+  }, []);
+
+  // Persist across a full app restart, not just in-app navigation — see
+  // loadOtaFile's comment above for why this needs real localStorage rather
+  // than just living in this always-mounted context.
+  useEffect(() => {
+    try {
+      if (otaFileName && otaFileBytes) {
+        const entry: StoredOtaFile = { name: otaFileName, bytesB64: bytesToBase64(otaFileBytes), fwMajor: otaFwMajor, fwMinor: otaFwMinor };
+        localStorage.setItem(OTA_FILE_LS_KEY, JSON.stringify(entry));
+      } else {
+        localStorage.removeItem(OTA_FILE_LS_KEY);
+      }
+    } catch {
+      /* ignore — e.g. quota exceeded on a very large firmware file */
+    }
+  }, [otaFileName, otaFileBytes, otaFwMajor, otaFwMinor]);
 
   const [bulkTransport, setBulkTransportState] = useState<BulkTransport>("http");
   const [tcpPushState, setTcpPushState] = useState<TcpPushState>({ state: "stopped", error: null, port: null });
@@ -501,6 +584,13 @@ export function HermesProvider({ children }: { children: ReactNode }) {
       abortOta,
       startBroker,
       stopBroker,
+      otaFileName,
+      otaFileBytes,
+      otaFwMajor,
+      otaFwMinor,
+      setOtaFile,
+      setOtaFwMajor,
+      setOtaFwMinor,
     }),
     [
       config, setConfig, token, user, login, signup, logout, connected, brokerState, boards, sessions, events,
@@ -508,6 +598,7 @@ export function HermesProvider({ children }: { children: ReactNode }) {
       bulkTransport, setBulkTransport, tcpPushState, startTcpPush, stopTcpPush,
       serialPorts, refreshSerialPorts, serialLinkState, connectSerial, disconnectSerial,
       refreshBoards, removeBoard, startOta, abortOta, startBroker, stopBroker,
+      otaFileName, otaFileBytes, otaFwMajor, otaFwMinor, setOtaFile, setOtaFwMajor, setOtaFwMinor,
     ],
   );
 

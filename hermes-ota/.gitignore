@@ -50,3 +50,4 @@ ota/firmware/*
 
 # Tauri / Rust build output
 src-tauri/target/
+dist-exe/

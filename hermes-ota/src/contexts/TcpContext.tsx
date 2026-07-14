@@ -1,6 +1,7 @@
 import React, { createContext, useContext, useState, useEffect, useRef } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { useHermes } from "@/contexts/HermesContext";
+import { WS_BASE } from "@/lib/backend";
 
 export interface Interaction {
   type: 'tx' | 'rx';
@@ -17,6 +18,19 @@ export interface ActiveEndpoint {
   baudRate?: number;
   canInterface?: string;   // "canalystii" | "serial" — which real USB-CAN adapter kind
   channel?: number;        // canalystii channel index (0 = CAN1, 1 = CAN2)
+}
+
+export interface DetectedDevice {
+  type: string;
+  port: string;
+  description: string;
+  manufacturer: string;
+  interface: string;
+  driver_ok: boolean;
+  channel?: number;
+  likely_can?: boolean;
+  windows_status?: string;
+  error?: string;
 }
 
 // Human-readable connection label — a canalystii endpoint has no comPort
@@ -42,11 +56,23 @@ interface TcpContextType {
   sendMessage: (msg: string | Uint8Array, displayAs?: string) => Promise<void>;
   disconnect: () => void;
   clearFeed: () => void;
+  // USB-CAN device/channel picked on the Connect page, before actually
+  // connecting — lives here (always-mounted) instead of local state on that
+  // page, because local state reset on every navigation away and back,
+  // silently reverting the channel selection to the first device found
+  // (usually CAN1) even after the operator had deliberately picked CAN2.
+  usbCanDevices: DetectedDevice[];
+  setUsbCanDevices: (devices: DetectedDevice[]) => void;
+  usbCanSelectedDevice: DetectedDevice | null;
+  setUsbCanSelectedDevice: (d: DetectedDevice | null) => void;
+  usbCanChannel: number;
+  setUsbCanChannel: (ch: number) => void;
 }
 
 const TcpContext = createContext<TcpContextType | undefined>(undefined);
 
 const ENDPOINT_STORAGE_KEY = "tcp.activeEndpoint";
+const USB_CAN_SELECTION_KEY = "tcp.usbCanSelection";
 
 const readStoredEndpoint = (): ActiveEndpoint | null => {
   if (typeof window === 'undefined') return null;
@@ -59,6 +85,23 @@ const readStoredEndpoint = (): ActiveEndpoint | null => {
   return null;
 };
 
+// Restoring the picked device/channel across a full app restart (not just an
+// in-app route change — see the comment above usbCanDevices) needs actual
+// localStorage persistence, since a closed-and-reopened exe is a fresh page
+// load where every in-memory context resets regardless of which one it lived
+// in, same as activeEndpoint above.
+const readStoredUsbCanSelection = (): { device: DetectedDevice | null; channel: number } => {
+  if (typeof window === 'undefined') return { device: null, channel: 0 };
+  try {
+    const raw = window.localStorage.getItem(USB_CAN_SELECTION_KEY);
+    if (!raw) return { device: null, channel: 0 };
+    const parsed = JSON.parse(raw);
+    return { device: parsed?.device ?? null, channel: typeof parsed?.channel === "number" ? parsed.channel : 0 };
+  } catch {
+    return { device: null, channel: 0 };
+  }
+};
+
 export const TcpProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const { token } = useHermes();
   // /ws/bus now requires auth — read via ref so connect() (a stable function,
@@ -69,6 +112,16 @@ export const TcpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [feed, setFeed] = useState<Interaction[]>([]);
   const [status, setStatus] = useState("Disconnected");
   const [activeEndpoint, setActiveEndpoint] = useState<ActiveEndpoint | null>(() => readStoredEndpoint());
+  const [usbCanDevices, setUsbCanDevices] = useState<DetectedDevice[]>([]);
+  const [usbCanSelectedDevice, setUsbCanSelectedDevice] = useState<DetectedDevice | null>(() => readStoredUsbCanSelection().device);
+  const [usbCanChannel, setUsbCanChannel] = useState<number>(() => readStoredUsbCanSelection().channel);
+
+  // Persist across a full app restart, not just in-app navigation.
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(USB_CAN_SELECTION_KEY, JSON.stringify({ device: usbCanSelectedDevice, channel: usbCanChannel }));
+    } catch {}
+  }, [usbCanSelectedDevice, usbCanChannel]);
   const wsRef = useRef<WebSocket | null>(null);
   const hasAutoReconnected = useRef(false);
   const isTauri = typeof window !== 'undefined' && !!(window as any).__TAURI_INTERNALS__;
@@ -129,8 +182,8 @@ export const TcpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       // The bridge connects to the in-process amqtt broker on localhost:1883
       // and translates WS frame strings ↔ MQTT topics `hermes/board-XXX/can/*`.
       const wsUrl = tokenRef.current
-        ? `ws://localhost:8100/ws/bus?token=${encodeURIComponent(tokenRef.current)}`
-        : "ws://localhost:8100/ws/bus";
+        ? `${WS_BASE}/ws/bus?token=${encodeURIComponent(tokenRef.current)}`
+        : `${WS_BASE}/ws/bus`;
 
       setStatus(protocol === "mqtt"
         ? `Bridge: Connecting MQTT broker ${ip}:${port}...`
@@ -149,9 +202,12 @@ export const TcpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           return;
         }
 
-        // Handle errors from serial bridge
+        // Handle errors from serial bridge — the bus never actually opened,
+        // so don't leave activeEndpoint set (it was set optimistically in
+        // onopen/connect() before we knew whether this would succeed).
         if (data.error) {
           setStatus(`Error: ${data.error}`);
+          setActiveEndpoint(null);
           return;
         }
 
@@ -199,6 +255,7 @@ export const TcpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       ws.onclose = (e) => {
         console.log("[WS] closed", e.code, e.reason);
         setStatus("Bridge Disconnected");
+        setActiveEndpoint(null);
       };
       wsRef.current = ws;
     }
@@ -294,7 +351,13 @@ export const TcpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         connect,
         sendMessage,
         disconnect,
-        clearFeed
+        clearFeed,
+        usbCanDevices,
+        setUsbCanDevices,
+        usbCanSelectedDevice,
+        setUsbCanSelectedDevice,
+        usbCanChannel,
+        setUsbCanChannel
     }}>
       {children}
     </TcpContext.Provider>

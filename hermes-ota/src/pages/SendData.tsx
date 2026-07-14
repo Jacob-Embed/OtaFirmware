@@ -363,7 +363,7 @@ export default function SendData() {
                   } className="h-8 text-xs font-mono" />
               </div>
               <Button onClick={handleDispatch} disabled={!inputVal.trim() || !isConnected}
-                className="bg-orange-600 hover:bg-orange-500 text-white h-8 px-4 text-xs shrink-0">
+                className="bg-slate-900 hover:bg-slate-800 text-white dark:bg-slate-100 dark:hover:bg-slate-200 dark:text-slate-900 h-8 px-4 text-xs shrink-0">
                 <Send className="mr-1 h-3 w-3" /> Send
               </Button>
             </div>
@@ -386,7 +386,7 @@ export default function SendData() {
                   </Badge>
                 )}
                 {!trafRunning ? (
-                  <Button size="sm" className="h-7 text-xs gap-1 bg-green-600 hover:bg-green-500" onClick={startTraffic} disabled={!isConnected}>
+                  <Button size="sm" className="h-7 text-xs gap-1 bg-slate-900 hover:bg-slate-800 text-white dark:bg-slate-100 dark:hover:bg-slate-200 dark:text-slate-900" onClick={startTraffic} disabled={!isConnected}>
                     <Play className="h-3 w-3" /> Start
                   </Button>
                 ) : (
@@ -516,7 +516,7 @@ export default function SendData() {
               <div className="flex rounded-md border border-border/40 overflow-hidden mr-1">
                 {(["can", "hex", "dec", "ascii", "string"] as const).map(m => (
                   <Button key={m} size="sm" variant={liveDisplay === m ? "default" : "ghost"}
-                    className={`h-6 rounded-none text-[10px] px-2 ${liveDisplay === m ? "bg-blue-600" : ""}`}
+                    className="h-6 rounded-none text-[10px] px-2"
                     onClick={() => setLiveDisplay(m)}>{m.toUpperCase()}</Button>
                 ))}
               </div>
@@ -582,7 +582,7 @@ export default function SendData() {
             {sensorActive ? "Sensor Graph" : "RX Throughput"}
           </CardTitle>
           <div className="flex gap-1 items-center">
-            <Button variant="ghost" size="icon" className={`h-7 w-7 ${showSensorConfig ? "text-green-400 bg-green-500/10" : "text-muted-foreground"}`}
+            <Button variant="ghost" size="icon" className={`h-7 w-7 ${showSensorConfig ? "text-foreground bg-accent" : "text-muted-foreground"}`}
               onClick={() => setShowSensorConfig(v => !v)}><Settings2 className="h-3.5 w-3.5" /></Button>
             <Badge variant="outline" className={`text-[9px] ${hasRealData ? "text-green-400 border-green-400/30" : "text-muted-foreground"}`}>
               <span className={`inline-block h-1.5 w-1.5 rounded-full mr-1 ${hasRealData ? "bg-green-400 animate-pulse" : "bg-muted-foreground"}`} />
@@ -592,7 +592,7 @@ export default function SendData() {
         </CardHeader>
         {showSensorConfig && (
           <div className="px-4 py-2 border-b border-border/20 bg-muted/50 flex items-center gap-3 flex-wrap">
-            <Button variant={sensorEnabled ? "default" : "outline"} size="sm" className={`h-6 text-[10px] ${sensorEnabled ? "bg-green-600" : ""}`}
+            <Button variant={sensorEnabled ? "default" : "outline"} size="sm" className="h-6 text-[10px]"
               onClick={() => setSensorEnabled(v => !v)}>Sensor: {sensorEnabled ? "ON" : "OFF"}</Button>
             <div className="flex items-center gap-1"><Label className="text-[9px]">Delim:</Label><Input value={sensorDelimiter} onChange={e => setSensorDelimiter(e.target.value)} className="h-6 w-10 text-[10px] font-mono" /></div>
             <div className="flex items-center gap-1"><Label className="text-[9px]">B/S:</Label>
@@ -602,14 +602,14 @@ export default function SendData() {
         )}
         <div className="px-4 py-2 border-b border-border/20 bg-muted/30 flex items-center gap-2 flex-wrap text-[10px]">
           <div className="flex rounded-md border border-border/40 overflow-hidden">
-            <Button variant={historyMode ? "ghost" : "default"} size="sm" className={`h-6 rounded-none text-[10px] px-2 ${!historyMode ? "bg-green-600" : ""}`}
+            <Button variant={historyMode ? "ghost" : "default"} size="sm" className="h-6 rounded-none text-[10px] px-2"
               onClick={() => setHistoryMode(false)}><Activity className="h-3 w-3 mr-1" />Live</Button>
-            <Button variant={historyMode ? "default" : "ghost"} size="sm" className={`h-6 rounded-none text-[10px] px-2 ${historyMode ? "bg-purple-600" : ""}`}
+            <Button variant={historyMode ? "default" : "ghost"} size="sm" className="h-6 rounded-none text-[10px] px-2"
               onClick={() => setHistoryMode(true)}><History className="h-3 w-3 mr-1" />History</Button>
           </div>
           {!historyMode && (
             <Button variant={sensorEnabled ? "default" : "outline"} size="sm"
-              className={`h-6 text-[10px] px-2 ${sensorEnabled ? "bg-emerald-600" : ""}`}
+              className="h-6 text-[10px] px-2"
               onClick={() => setSensorEnabled(v => !v)}>
               Sensor: {sensorEnabled ? "ON" : "OFF"}
             </Button>

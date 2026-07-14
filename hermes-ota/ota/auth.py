@@ -38,11 +38,12 @@ def verify_password(password: str, password_hash: str) -> bool:
         return False
 
 
-def create_access_token(user_id: int, username: str) -> str:
+def create_access_token(user_id: int, username: str, role: str = "operator") -> str:
     now = time.time()
     payload = {
         "sub": str(user_id),
         "username": username,
+        "role": role,
         "iat": now,
         "exp": now + _SETTINGS.jwt_expires_days * 86400,
     }
@@ -54,7 +55,7 @@ def decode_token(token: str) -> Optional[Dict[str, Any]]:
         payload = jwt.decode(token, _SETTINGS.jwt_secret, algorithms=[_JWT_ALGO])
     except jwt.PyJWTError:
         return None
-    return {"id": int(payload["sub"]), "username": payload["username"]}
+    return {"id": int(payload["sub"]), "username": payload["username"], "role": payload.get("role", "operator")}
 
 
 def _bearer_token(authorization: Optional[str]) -> Optional[str]:

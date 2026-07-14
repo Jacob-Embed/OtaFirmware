@@ -1,13 +1,12 @@
 import { useState } from "react";
 import { Link, useLocation, useNavigate } from "react-router-dom";
-import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "@/components/ui/card";
+import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Button } from "@/components/ui/button";
 import { Loader2 } from "lucide-react";
 import { toast } from "sonner";
 import { useHermes } from "@/contexts/HermesContext";
-import logo from "@/assets/hermes-logo.svg";
 
 export default function Login() {
   const { login } = useHermes();
@@ -36,9 +35,8 @@ export default function Login() {
     <div className="min-h-screen flex items-center justify-center p-4">
       <Card className="w-full max-w-sm">
         <CardHeader className="items-center text-center space-y-2">
-          <img src={logo} alt="Hermes" className="h-10 w-10" />
-          <CardTitle>Sign in to Hermes OTA</CardTitle>
-          <CardDescription>Operator login</CardDescription>
+          <img src="/logo.jpg" alt="Embed I/O Monitoring" className="h-10 w-10 rounded" />
+          <CardTitle>Sign in to Embed I/O Monitoring</CardTitle>
         </CardHeader>
         <CardContent>
           <form onSubmit={onSubmit} className="space-y-4">

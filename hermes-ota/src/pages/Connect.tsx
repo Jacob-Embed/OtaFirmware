@@ -7,40 +7,33 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Badge } from "@/components/ui/badge";
 import { Plug, Unplug, Loader2, Usb, RefreshCw, AlertTriangle, ArrowUpCircle, ArrowDownCircle, Power, PowerOff } from "lucide-react";
 import { toast } from "sonner";
-import { useTcpStream } from "@/hooks/useTcpStream";
+import { useTcpStream, type DetectedDevice } from "@/hooks/useTcpStream";
 import { useHermes } from "@/contexts/HermesContext";
 
-interface DetectedDevice {
-  type: string;
-  port: string;
-  description: string;
-  manufacturer: string;
-  interface: string;
-  driver_ok: boolean;
-  channel?: number;
-  likely_can?: boolean;
-  windows_status?: string;
-  error?: string;
-}
-
 export default function Connect() {
-  const { status, connect, isTauri, disconnect, activeEndpoint, rxCount, txCount, rxFps, txFps } = useTcpStream();
+  const {
+    status, connect, isTauri, disconnect, activeEndpoint, rxCount, txCount, rxFps, txFps,
+    usbCanDevices: devices, setUsbCanDevices: setDevices,
+    usbCanSelectedDevice: selectedDevice, setUsbCanSelectedDevice: setSelectedDevice,
+    usbCanChannel: canChannel, setUsbCanChannel: setCanChannel,
+  } = useTcpStream();
   const { config, token } = useHermes();
   const fps = rxFps + txFps;
 
-  const [protocol, setProtocol] = useState(activeEndpoint?.protocol ?? "mqtt");
+  const [protocol, setProtocol] = useState(activeEndpoint?.protocol ?? "usb-can");
   const [ip, setIp] = useState(activeEndpoint?.ip ?? "127.0.0.1");
   const [port, setPort] = useState(activeEndpoint?.port ?? "1883");
   const [comPort, setComPort] = useState(activeEndpoint?.comPort ?? "");
   const [baudRate, setBaudRate] = useState(activeEndpoint?.baudRate ?? 500000);
-  const [canChannel, setCanChannel] = useState(0);
   const [connected, setConnected] = useState(false);
   const [loading, setLoading] = useState(false);
 
-  // USB-CAN devices
-  const [devices, setDevices] = useState<DetectedDevice[]>([]);
+  // Device/channel selection now lives in TcpContext (usbCanDevices/
+  // usbCanSelectedDevice/usbCanChannel above) — see that file's comment for
+  // why: this used to be local state here, which reset to the first
+  // device/CAN1 every time you navigated away and back, even after
+  // deliberately picking CAN2.
   const [scanning, setScanning] = useState(false);
-  const [selectedDevice, setSelectedDevice] = useState<DetectedDevice | null>(null);
 
   useEffect(() => {
     if (activeEndpoint) {
@@ -129,7 +122,6 @@ export default function Connect() {
             <Select value={protocol} onValueChange={setProtocol} disabled={connected}>
               <SelectTrigger className="h-9"><SelectValue /></SelectTrigger>
               <SelectContent>
-                <SelectItem value="mqtt">MQTT (Ethernet — Hermes)</SelectItem>
                 <SelectItem value="usb-can">USB-CAN Adapter</SelectItem>
               </SelectContent>
             </Select>
@@ -164,10 +156,24 @@ export default function Connect() {
 
                 {devices.length > 0 ? (
                   <div className="space-y-1.5">
-                    {devices.map((d, i) => (
+                    {devices.map((d, i) => {
+                      // Compare by (interface, channel, port) instead of object
+                      // reference — `devices` is replaced wholesale by every
+                      // Refresh (setDevices(data.devices)), so a reference
+                      // check went stale the moment you refreshed after
+                      // picking a device: the row would silently stop
+                      // showing as selected even though canChannel/
+                      // selectedDevice were still correct underneath,
+                      // making it easy to lose track of which physical
+                      // channel (CAN1 vs CAN2) is actually about to be used.
+                      const isSelected = !!selectedDevice
+                        && selectedDevice.interface === d.interface
+                        && selectedDevice.channel === d.channel
+                        && selectedDevice.port === d.port;
+                      return (
                       <button key={i} onClick={() => { setSelectedDevice(d); setCanChannel(d.channel ?? 0); }} disabled={connected}
                         className={`w-full text-left p-2.5 rounded-lg border transition-all ${
-                          selectedDevice === d ? "border-primary bg-primary/5 ring-1 ring-primary/20" : "border-border/30 hover:bg-accent/30"
+                          isSelected ? "border-primary bg-primary/5 ring-1 ring-primary/20" : "border-border/30 hover:bg-accent/30"
                         } ${!d.driver_ok ? "opacity-50" : ""}`}>
                         <div className="flex items-center gap-2">
                           <Usb className={`h-3.5 w-3.5 ${d.driver_ok ? "text-blue-400" : "text-destructive"}`} />
@@ -177,7 +183,8 @@ export default function Connect() {
                           </Badge>
                         </div>
                       </button>
-                    ))}
+                      );
+                    })}
                   </div>
                 ) : (
                   <div className="p-3 rounded-lg border border-border/30 bg-muted/20 text-center">
@@ -202,7 +209,21 @@ export default function Connect() {
                 <div className="grid grid-cols-2 gap-3">
                   <div className="space-y-1.5">
                     <Label className="text-[10px] uppercase font-bold text-muted-foreground">Channel</Label>
-                    <Select value={String(canChannel)} onValueChange={v => setCanChannel(Number(v))} disabled={connected}>
+                    <Select
+                      value={String(canChannel)}
+                      onValueChange={(v) => {
+                        const ch = Number(v);
+                        setCanChannel(ch);
+                        // Keep the device-list highlight in sync too — without
+                        // this, changing the channel here alone left the OLD
+                        // row still highlighted above, so the two controls
+                        // could visibly disagree about which channel was
+                        // actually about to be used on Connect.
+                        const match = devices.find((d) => d.interface === selectedDevice?.interface && d.channel === ch);
+                        if (match) setSelectedDevice(match);
+                      }}
+                      disabled={connected}
+                    >
                       <SelectTrigger className="h-9"><SelectValue /></SelectTrigger>
                       <SelectContent>
                         <SelectItem value="0">CAN1 (H, S, L)</SelectItem>
@@ -268,11 +289,18 @@ export default function Connect() {
                 </div>
               )}
               {!connected ? (
-                <Button size="sm" className="h-7 text-xs gap-1.5 bg-green-600 hover:bg-green-500" onClick={handleConnect}
-                  disabled={loading || (isUsbCan ? (!selectedDevice || !selectedDevice.driver_ok) : (!ip || !port))}>
-                  {loading ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Power className="h-3.5 w-3.5" />}
-                  Go ON Bus
-                </Button>
+                <>
+                  {isUsbCan && selectedDevice?.driver_ok && (
+                    <span className="text-[10px] font-mono text-muted-foreground">
+                      will connect: CAN{canChannel + 1}
+                    </span>
+                  )}
+                  <Button size="sm" className="h-7 text-xs gap-1.5 bg-slate-900 hover:bg-slate-800 text-white dark:bg-slate-100 dark:hover:bg-slate-200 dark:text-slate-900" onClick={handleConnect}
+                    disabled={loading || (isUsbCan ? (!selectedDevice || !selectedDevice.driver_ok) : (!ip || !port))}>
+                    {loading ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Power className="h-3.5 w-3.5" />}
+                    Go ON Bus
+                  </Button>
+                </>
               ) : (
                 <Button size="sm" variant="destructive" className="h-7 text-xs gap-1.5" onClick={handleDisconnect}>
                   <PowerOff className="h-3.5 w-3.5" />

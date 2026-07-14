@@ -5,17 +5,26 @@ Read once at import time; immutable thereafter.
 """
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 from typing import List, Optional
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-ROOT = Path(__file__).resolve().parent
+# Packaged exe (PyInstaller): __file__ resolves inside the temp extraction
+# dir, which is wiped between runs — firmware/keys/logs/.env must instead
+# live next to the actual .exe on disk so they persist and are user-editable.
+if getattr(sys, "frozen", False):
+    ROOT = Path(sys.executable).resolve().parent
+    _ENV_FILE = ROOT / ".env"
+else:
+    ROOT = Path(__file__).resolve().parent
+    _ENV_FILE = ROOT.parent / ".env"
 
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
-        env_file=str(ROOT.parent / ".env"),
+        env_file=str(_ENV_FILE),
         env_file_encoding="utf-8",
         env_prefix="HERMES_",
         case_sensitive=False,
@@ -69,7 +78,7 @@ class Settings(BaseSettings):
     # The init_db CLI (`python -m ota.init_db`) creates the database if it
     # doesn't exist and applies the schema. Production: store the password in
     # a secret manager and pass via env, never check it into git.
-    database_url: str = "postgresql://postgres:postgres@127.0.0.1:5432/hermes"
+    database_url: str = "postgresql://postgres:postgres@127.0.0.1:5432/embed_io_monitoring"
 
     firmware_dir: str = str(ROOT / "firmware")
     keys_dir: str = str(ROOT / "keys")

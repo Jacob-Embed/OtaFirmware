@@ -1,6 +1,6 @@
 import { useTcp } from "@/contexts/TcpContext";
 
-export type { Interaction, ActiveEndpoint } from "@/contexts/TcpContext";
+export type { Interaction, ActiveEndpoint, DetectedDevice } from "@/contexts/TcpContext";
 
 export function useTcpStream() {
   const context = useTcp();
@@ -17,6 +17,12 @@ export function useTcpStream() {
     txFps: context.txFps,
     sendMessage: context.sendMessage,
     disconnect: context.disconnect,
-    clearFeed: context.clearFeed
+    clearFeed: context.clearFeed,
+    usbCanDevices: context.usbCanDevices,
+    setUsbCanDevices: context.setUsbCanDevices,
+    usbCanSelectedDevice: context.usbCanSelectedDevice,
+    setUsbCanSelectedDevice: context.setUsbCanSelectedDevice,
+    usbCanChannel: context.usbCanChannel,
+    setUsbCanChannel: context.setUsbCanChannel
   };
 }

@@ -1,21 +1,46 @@
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Cpu, CircleDot, ListChecks, Play, RefreshCw, Square, ToggleLeft } from "lucide-react";
+import { Switch } from "@/components/ui/switch";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { Cpu, Play, RefreshCw, Square } from "lucide-react";
 import { useBoards } from "@/contexts/BoardContext";
 import { useTcpStream } from "@/hooks/useTcpStream";
 
-// ── Sequencer (SRS §9.2) — the one genuinely per-node control this protocol
-// supports. CAN ID 0x200+N, same 8-byte layout Sequence Control uses.
-const CAN_TX_BASE = 0x200;
-const REG_SEQ_CMD = 0x01;
+/**
+ * Board Detail — a single selected board's real data: sequencer channel
+ * state (SRS §9.2, 0x180+N/0x200+N), digital inputs, recent events, and
+ * output control. Outputs are fleet-wide (SRS 0x100 is a broadcast with no
+ * per-node address — see BoardContext.tsx), everything else here is
+ * genuinely specific to the selected board.
+ */
+
+// ── Sequencer wire format — same 8-byte layout as SequenceControl.tsx ──────
+const CAN_TX_BASE = 0x200; // host → board
+const CAN_RX_BASE = 0x180; // board → host
 const CMD_WRITE = 0x01;
+const CMD_READ_RESPONSE = 0x03;
+const CMD_EVENT = 0x04;
+const REG_SEQ_CMD = 0x01;
+const REG_FLAG = 0x02;
+
 const CHANNELS: { id: number; label: string }[] = [
   { id: 0, label: "J11" },
   { id: 1, label: "J12" },
   { id: 2, label: "J5" },
   { id: 3, label: "J7" },
 ];
+
+interface ChannelState {
+  state: string; // IDLE / RUNNING / YB Fault / Mid-Abort
+  flag: number;
+  running: boolean;
+  startedAt: number | null;
+}
+
+const blankChannel = (): ChannelState => ({ state: "IDLE", flag: 0, running: false, startedAt: null });
 
 function buildSeqFrame(nodeId: number, channel: number, valueLow: number): string {
   const id = (CAN_TX_BASE + nodeId).toString(16).toUpperCase().padStart(3, "0");
@@ -25,48 +50,128 @@ function buildSeqFrame(nodeId: number, channel: number, valueLow: number): strin
 }
 
 // Only real per-NodeID CAN boards (BoardContext's "Node N" ids) can be
-// addressed on 0x200+N — MQTT/Hermes boards use a different transport.
+// addressed on 0x200+N/0x180+N — MQTT/Hermes boards use a different transport.
 function nodeIdOf(boardId: string): number | null {
   const m = /^Node (\d+)$/.exec(boardId);
   return m ? parseInt(m[1], 10) : null;
 }
 
 export default function BoardControl() {
-  const { boards, selectedBoardId, selectBoard, writeOutputs, refreshBoards, connected, isDemo, getConfig } = useBoards();
-  const { sendMessage } = useTcpStream();
+  const {
+    boards, selectedBoardId, selectBoard, toggleOutput, writeOutputs, refreshBoards,
+    connected, isDemo, getConfig, logs,
+  } = useBoards();
+  const { feed, sendMessage } = useTcpStream();
 
-  const onlineBoards = boards.filter(b => b.status === "online").length;
-  // Outputs are a single shared fleet-wide relay state (SRS 0x100 is a
-  // broadcast with no per-node address) — every board entry mirrors the same
-  // array, so any one of them is the fleet's current output state.
-  const sharedOutputs = boards[0]?.outputs ?? Array(15).fill(false);
-  const anyBoardId = boards[0]?.id ?? "";
+  const board = boards.find((b) => b.id === selectedBoardId) ?? null;
+  const cfg = board ? getConfig(board.id) : null;
+  const nodeId = board ? nodeIdOf(board.id) : null;
 
-  const inNameFor = (boardId: string, i: number) => getConfig(boardId).inputNames[i] || `Input ${i + 1}`;
-  const boardLabel = (b: { id: string }) => {
-    const c = getConfig(b.id);
-    return c.boardName || b.id;
-  };
+  const outName = (i: number) => cfg?.outputNames[i] || `DO${i + 1}`;
+  const inName = (i: number) => cfg?.inputNames[i] || `DI${i + 1}`;
+  const boardLabel = (b: { id: string }) => getConfig(b.id).boardName || b.id;
+
+  // ── Per-channel sequencer state — real data, scoped to the selected board ──
+  const [channels, setChannels] = useState<Map<number, ChannelState>>(new Map());
+  const lastProcessedTsRef = useRef(0);
+
+  useEffect(() => {
+    setChannels(new Map());
+    lastProcessedTsRef.current = 0;
+  }, [selectedBoardId]);
+
+  useEffect(() => {
+    if (nodeId === null || feed.length === 0) return;
+    let maxTs = lastProcessedTsRef.current;
+    const updates: { ch: number; reg: number; value: number }[] = [];
+
+    for (const f of feed) {
+      if (f.type !== "rx") continue;
+      const frameTs = new Date(f.timestamp).getTime() || 0;
+      if (frameTs <= lastProcessedTsRef.current) continue;
+      if (frameTs > maxTs) maxTs = frameTs;
+
+      let text = f.message;
+      if (f.raw) {
+        const bytes: number[] = [];
+        for (let k = 0; k < f.raw.length; k += 2) bytes.push(parseInt(f.raw.slice(k, k + 2), 16));
+        text = new TextDecoder("utf-8", { fatal: false }).decode(new Uint8Array(bytes));
+      }
+      for (const line of text.split(/[\r\n]+/).filter((l) => l.trim())) {
+        const h = line.indexOf("#");
+        if (h === -1) continue;
+        const canId = parseInt(line.slice(0, h).trim(), 16);
+        if (canId !== CAN_RX_BASE + nodeId) continue;
+        const dataStr = line.slice(h + 1).trim();
+        const dataBytes: number[] = [];
+        for (let k = 0; k + 1 < dataStr.length && dataBytes.length < 8; k += 2) dataBytes.push(parseInt(dataStr.slice(k, k + 2), 16));
+        if (dataBytes.length < 5) continue;
+        const cmd = dataBytes[2];
+        if (cmd !== CMD_EVENT && cmd !== CMD_READ_RESPONSE) continue;
+        if (cmd === CMD_EVENT) updates.push({ ch: dataBytes[0], reg: dataBytes[1], value: (dataBytes[3] << 8) | dataBytes[4] });
+      }
+    }
+    lastProcessedTsRef.current = maxTs;
+    if (updates.length === 0) return;
+
+    setChannels((prev) => {
+      const next = new Map(prev);
+      for (const u of updates) {
+        const cs = { ...(next.get(u.ch) ?? blankChannel()) };
+        if (u.reg === REG_SEQ_CMD) {
+          if (u.value === 0) { cs.running = false; cs.state = cs.flag === 0 ? "IDLE" : cs.state; cs.startedAt = null; }
+          else if (u.value === 1) { cs.running = true; cs.flag = 0; cs.state = "RUNNING"; cs.startedAt = Date.now(); }
+        } else if (u.reg === REG_FLAG) {
+          cs.flag = u.value;
+          if (u.value === 1) cs.state = "YB Fault";
+          else if (u.value === 2) cs.state = "Mid-Abort";
+          else if (u.value === 0 && !cs.running) cs.state = "IDLE";
+        }
+        next.set(u.ch, cs);
+      }
+      return next;
+    });
+  }, [feed, nodeId]);
+
+  // 1 Hz tick so elapsed-running-time labels stay live.
+  const [, forceTick] = useState(0);
+  useEffect(() => {
+    const id = setInterval(() => forceTick((t) => t + 1), 1000);
+    return () => clearInterval(id);
+  }, []);
+
+  const overallState = useMemo(() => {
+    const list = [...channels.values()];
+    if (list.some((c) => c.flag === 1)) return "YB FAULT";
+    if (list.some((c) => c.flag === 2)) return "MID-ABORT";
+    if (list.some((c) => c.running)) return "RUNNING";
+    return "IDLE";
+  }, [channels]);
+
+  // ── Channel Control ───────────────────────────────────────────────────
+  const [ctrlChannel, setCtrlChannel] = useState(0);
+  const sendStart = () => { if (nodeId !== null) sendMessage(buildSeqFrame(nodeId, ctrlChannel, 1)); };
+  const sendStop = () => { if (nodeId !== null) sendMessage(buildSeqFrame(nodeId, ctrlChannel, 0)); };
+
+  const boardEvents = board ? logs.filter((l) => l.boardId === board.id).slice(-30).reverse() : [];
+  const onlineBoards = boards.filter((b) => b.status === "online").length;
 
   return (
     <div className="space-y-6">
       {/* Header */}
-      <div className="flex justify-between items-end">
+      <div className="flex justify-between items-end flex-wrap gap-3">
         <div>
-          <h1 className="text-2xl font-bold tracking-tight">Board Control</h1>
-          <p className="text-muted-foreground text-sm">
-            Fleet-wide output control (broadcast, SRS 0x100) &amp; per-board input monitoring
-          </p>
+          <h1 className="text-2xl font-bold tracking-tight">Board Detail</h1>
+          <p className="text-muted-foreground text-sm">Per-board sequencer, inputs, events &amp; fleet-wide outputs</p>
         </div>
         <div className="flex items-center gap-3">
           {isDemo && (
-            <Badge variant="outline" className="text-[10px] font-mono border-orange-400/40 text-orange-400 bg-orange-500/5">
-              <span className="inline-block h-1.5 w-1.5 rounded-full mr-1.5 bg-orange-400" />
-              DEMO
+            <Badge variant="outline" className="text-[10px] font-mono border-orange-600/40 text-orange-600 bg-orange-500/5">
+              <span className="inline-block h-1.5 w-1.5 rounded-full mr-1.5 bg-orange-500" /> DEMO
             </Badge>
           )}
-          <Badge variant="outline" className={`text-[10px] font-mono ${connected ? "border-success/30 text-success bg-success/5" : isDemo ? "border-orange-400/30 text-orange-400 bg-orange-500/5" : "border-destructive/30 text-destructive bg-destructive/5"}`}>
-            <span className={`inline-block h-1.5 w-1.5 rounded-full mr-1.5 ${connected ? "bg-success animate-pulse" : "bg-orange-400"}`} />
+          <Badge variant="outline" className={`text-[10px] font-mono ${connected ? "border-success/30 text-success bg-success/5" : isDemo ? "border-orange-600/30 text-orange-600 bg-orange-500/5" : "border-destructive/30 text-destructive bg-destructive/5"}`}>
+            <span className={`inline-block h-1.5 w-1.5 rounded-full mr-1.5 ${connected ? "bg-success animate-pulse" : "bg-orange-500"}`} />
             {connected ? `${onlineBoards}/${boards.length} Online` : isDemo ? `${onlineBoards} Simulated` : "Backend Offline"}
           </Badge>
           <Button variant="outline" size="sm" className="h-8" onClick={refreshBoards}>
@@ -76,7 +181,7 @@ export default function BoardControl() {
       </div>
 
       {boards.length === 0 ? (
-        <Card className="glass-card border-dashed">
+        <Card className="border-dashed">
           <CardContent className="flex flex-col items-center justify-center py-16 text-center space-y-3">
             <Cpu className="h-10 w-10 text-muted-foreground/30" />
             <p className="text-muted-foreground">No boards discovered yet — connect on the Connect page.</p>
@@ -84,118 +189,179 @@ export default function BoardControl() {
         </Card>
       ) : (
         <>
-          {/* All Boards — the only real output control this protocol supports */}
-          <Card className="glass-card border-primary/20">
-            <CardHeader className="pb-3 border-b border-border/20">
-              <div className="flex items-center justify-between">
-                <CardTitle className="text-base flex items-center gap-2">
-                  <ToggleLeft className="h-4 w-4 text-orange-400" /> All Boards — Outputs (Relay Control)
-                </CardTitle>
-                <div className="flex gap-2">
-                  <Button variant="outline" size="sm" className="h-7 text-[10px] uppercase" onClick={() => writeOutputs(anyBoardId, Array(15).fill(true))}>
-                    All ON
-                  </Button>
-                  <Button variant="outline" size="sm" className="h-7 text-[10px] uppercase" onClick={() => writeOutputs(anyBoardId, Array(15).fill(false))}>
-                    All OFF
-                  </Button>
-                </div>
-              </div>
-              <p className="text-[10px] text-muted-foreground pt-1">
-                Broadcast to every board on the bus (SRS CAN ID 0x100 has no per-node address) — there is
-                only one shared output state for the whole fleet.
-              </p>
-            </CardHeader>
-            <CardContent className="pt-4">
-              <div className="flex items-center gap-3">
-                <span className="text-[9px] uppercase font-bold text-muted-foreground tracking-wider">Raw Bytes:</span>
-                <code className="text-xs font-mono text-primary">
-                  {(() => {
-                    let b0 = 0, b1 = 0;
-                    sharedOutputs.forEach((v, i) => {
-                      if (v) { if (i < 8) b0 |= 1 << i; else b1 |= 1 << (i - 8); }
-                    });
-                    return `0x${b0.toString(16).padStart(2, '0').toUpperCase()} 0x${b1.toString(16).padStart(2, '0').toUpperCase()}`;
-                  })()}
-                </code>
-                <span className="text-[9px] text-muted-foreground">({sharedOutputs.filter(Boolean).length}/15 active)</span>
-              </div>
-            </CardContent>
-          </Card>
+          <div className="flex items-center gap-4 flex-wrap">
+            <Select value={selectedBoardId ?? ""} onValueChange={selectBoard}>
+              <SelectTrigger className="w-64">
+                <SelectValue placeholder="Choose a board..." />
+              </SelectTrigger>
+              <SelectContent>
+                {boards.map((b) => (
+                  <SelectItem key={b.id} value={b.id}>
+                    <span className={`inline-block h-2 w-2 rounded-full mr-2 ${b.status === "online" ? "bg-success" : "bg-destructive"}`} />
+                    {boardLabel(b)}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+            {board && <span className="text-sm text-muted-foreground">State: <span className="font-semibold text-foreground">{overallState}</span></span>}
+          </div>
 
-          {/* Per-board cards — output switches shown here are the SAME shared
-              state as above (toggling any one updates every card instantly),
-              while inputs are genuinely per-board real data. */}
-          <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
-            {boards.map((b) => (
-              <Card
-                key={b.id}
-                className={`glass-card cursor-pointer transition-colors ${b.id === selectedBoardId ? "ring-1 ring-primary/40" : ""}`}
-                onClick={() => selectBoard(b.id)}
-              >
-                <CardHeader className="pb-2 border-b border-border/20">
-                  <div className="flex items-center justify-between">
-                    <CardTitle className="text-sm flex items-center gap-2">
-                      <span className={`h-2 w-2 rounded-full ${b.status === "online" ? "bg-success animate-pulse" : "bg-destructive"}`} />
-                      {boardLabel(b)}
-                    </CardTitle>
-                    <Badge variant="outline" className={`text-[9px] ${b.status === "online" ? "border-success/30 text-success" : "border-destructive/30 text-destructive"}`}>
-                      {b.status}
-                    </Badge>
-                  </div>
-                </CardHeader>
-                <CardContent className="pt-3 space-y-3">
-                  <div>
-                    <p className="text-[9px] uppercase font-bold text-muted-foreground mb-1.5 flex items-center gap-1">
-                      <CircleDot className="h-3 w-3 text-blue-400" /> Inputs
-                    </p>
-                    <div className="flex flex-wrap gap-1.5">
-                      {b.inputs.map((val, i) => (
-                        <div
-                          key={i}
-                          title={`${inNameFor(b.id, i)}: ${val ? "HIGH" : "LOW"}`}
-                          className={`h-6 w-6 rounded-full border flex items-center justify-center text-[9px] font-mono ${
-                            val ? "bg-green-500/20 border-green-400/50 text-green-400" : "bg-muted/30 border-border/30 text-muted-foreground/50"
-                          }`}
-                        >
-                          {i + 1}
-                        </div>
-                      ))}
-                    </div>
-                  </div>
-                  {nodeIdOf(b.id) !== null && (
-                    <div>
-                      <p className="text-[9px] uppercase font-bold text-muted-foreground mb-1.5 flex items-center gap-1">
-                        <ListChecks className="h-3 w-3 text-primary" /> Sequencer (per-board, real)
+          {!board ? (
+            <Card className="border-dashed">
+              <CardContent className="py-10 text-center text-muted-foreground">Select a board above.</CardContent>
+            </Card>
+          ) : (
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+              {/* Left column */}
+              <div className="space-y-6">
+                <Card>
+                  <CardHeader className="pb-3"><CardTitle className="text-base">Channel Overview</CardTitle></CardHeader>
+                  <CardContent>
+                    {nodeId === null ? (
+                      <p className="text-xs text-muted-foreground">
+                        Not a real CAN node — no sequencer channel data available for this board.
                       </p>
-                      <div className="grid grid-cols-2 gap-1.5">
-                        {CHANNELS.map((ch) => (
-                          <div key={ch.id} className="flex items-center justify-between gap-1 p-1.5 rounded border border-border/30 bg-muted/20">
-                            <span className="text-[9px] font-mono text-muted-foreground">{ch.label}</span>
-                            <div className="flex gap-1">
-                              <button
-                                onClick={(e) => { e.stopPropagation(); sendMessage(buildSeqFrame(nodeIdOf(b.id)!, ch.id, 1)); }}
-                                title={`Start ${ch.label} on ${boardLabel(b)}`}
-                                className="h-5 w-5 rounded bg-emerald-500/10 border border-emerald-500/30 text-emerald-400 flex items-center justify-center"
-                              >
-                                <Play className="h-3 w-3" />
-                              </button>
-                              <button
-                                onClick={(e) => { e.stopPropagation(); sendMessage(buildSeqFrame(nodeIdOf(b.id)!, ch.id, 0)); }}
-                                title={`Stop ${ch.label} on ${boardLabel(b)}`}
-                                className="h-5 w-5 rounded bg-red-500/10 border border-red-500/30 text-red-400 flex items-center justify-center"
-                              >
-                                <Square className="h-3 w-3" />
-                              </button>
-                            </div>
+                    ) : (
+                      <Table>
+                        <TableHeader>
+                          <TableRow>
+                            <TableHead>Channel</TableHead>
+                            <TableHead>State</TableHead>
+                            <TableHead>Running</TableHead>
+                          </TableRow>
+                        </TableHeader>
+                        <TableBody>
+                          {CHANNELS.map((ch) => {
+                            const cs = channels.get(ch.id) ?? blankChannel();
+                            const elapsed = cs.running && cs.startedAt ? Math.floor((Date.now() - cs.startedAt) / 1000) : null;
+                            return (
+                              <TableRow key={ch.id}>
+                                <TableCell className="font-mono font-semibold">{ch.label}</TableCell>
+                                <TableCell>
+                                  <span className={
+                                    cs.state === "RUNNING" ? "text-blue-500" :
+                                    cs.state === "YB Fault" ? "text-amber-500" :
+                                    cs.state === "Mid-Abort" ? "text-destructive" : "text-muted-foreground"
+                                  }>
+                                    {cs.state}
+                                  </span>
+                                </TableCell>
+                                <TableCell className="font-mono text-xs text-muted-foreground">
+                                  {elapsed !== null ? `${elapsed}s` : "—"}
+                                </TableCell>
+                              </TableRow>
+                            );
+                          })}
+                        </TableBody>
+                      </Table>
+                    )}
+                  </CardContent>
+                </Card>
+
+                <Card>
+                  <CardHeader className="pb-3"><CardTitle className="text-base">Digital Inputs</CardTitle></CardHeader>
+                  <CardContent className="flex flex-wrap gap-2">
+                    {board.inputs.map((v, i) => (
+                      <Badge key={i} className={v ? "bg-success text-success-foreground hover:bg-success" : "bg-destructive text-destructive-foreground hover:bg-destructive"}>
+                        {inName(i)}: {v ? "HIGH" : "LOW"}
+                      </Badge>
+                    ))}
+                  </CardContent>
+                </Card>
+
+                <Card>
+                  <CardHeader className="pb-3"><CardTitle className="text-base">Recent Events</CardTitle></CardHeader>
+                  <CardContent>
+                    {boardEvents.length === 0 ? (
+                      <p className="text-xs text-muted-foreground">No events yet for this board.</p>
+                    ) : (
+                      <div className="space-y-1 max-h-56 overflow-y-auto">
+                        {boardEvents.map((e) => (
+                          <div key={e.id} className="text-[11px] font-mono flex gap-2">
+                            <span className="text-muted-foreground shrink-0">{new Date(e.timestamp).toLocaleString()}</span>
+                            <span>{e.label} · {e.value ? "ON" : "OFF"}</span>
                           </div>
                         ))}
                       </div>
+                    )}
+                  </CardContent>
+                </Card>
+              </div>
+
+              {/* Right column */}
+              <div className="space-y-6">
+                <Card>
+                  <CardHeader className="pb-3">
+                    <div className="flex items-center justify-between gap-2 flex-wrap">
+                      <CardTitle className="text-base">Output Control (fleet-wide, {board.outputs.length} channels)</CardTitle>
+                      <div className="flex gap-2">
+                        <Button
+                          size="sm"
+                          className="h-7 text-xs bg-slate-900 hover:bg-slate-800 text-white dark:bg-slate-100 dark:hover:bg-slate-200 dark:text-slate-900"
+                          onClick={() => writeOutputs(board.id, Array(board.outputs.length).fill(true))}
+                        >
+                          On All
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="destructive"
+                          className="h-7 text-xs"
+                          onClick={() => writeOutputs(board.id, Array(board.outputs.length).fill(false))}
+                        >
+                          Off All
+                        </Button>
+                      </div>
                     </div>
-                  )}
-                </CardContent>
-              </Card>
-            ))}
-          </div>
+                  </CardHeader>
+                  <CardContent>
+                    <p className="text-[10px] text-muted-foreground mb-3">
+                      Broadcast to every board (SRS CAN ID 0x100 has no per-node address) — On All/Off All and each toggle send immediately, fleet-wide.
+                    </p>
+                    <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
+                      {board.outputs.map((val, i) => (
+                        <div key={i} className="flex items-center justify-between gap-2 p-2 rounded border border-border/30">
+                          <span className="text-xs font-medium truncate">{outName(i)}</span>
+                          <Switch checked={val} onCheckedChange={(c) => toggleOutput(board.id, i, c)} />
+                        </div>
+                      ))}
+                    </div>
+                  </CardContent>
+                </Card>
+
+                <Card>
+                  <CardHeader className="pb-3"><CardTitle className="text-base">Channel Control</CardTitle></CardHeader>
+                  <CardContent className="space-y-3">
+                    {nodeId === null ? (
+                      <p className="text-xs text-muted-foreground">Not a real CAN node — no sequencer control available.</p>
+                    ) : (
+                      <>
+                        <div className="flex items-center gap-3">
+                          <Select value={String(ctrlChannel)} onValueChange={(v) => setCtrlChannel(parseInt(v, 10))}>
+                            <SelectTrigger className="w-32"><SelectValue /></SelectTrigger>
+                            <SelectContent>
+                              {CHANNELS.map((ch) => <SelectItem key={ch.id} value={String(ch.id)}>{ch.label}</SelectItem>)}
+                            </SelectContent>
+                          </Select>
+                          <Button size="sm" className="bg-slate-900 hover:bg-slate-800 text-white dark:bg-slate-100 dark:hover:bg-slate-200 dark:text-slate-900" onClick={sendStart}><Play className="mr-1.5 h-3.5 w-3.5" /> Start</Button>
+                          <Button size="sm" variant="destructive" onClick={sendStop}><Square className="mr-1.5 h-3.5 w-3.5" /> Stop</Button>
+                        </div>
+                        {(() => {
+                          const cs = channels.get(ctrlChannel) ?? blankChannel();
+                          const elapsed = cs.running && cs.startedAt ? Math.floor((Date.now() - cs.startedAt) / 1000) : null;
+                          return (
+                            <p className="text-xs text-muted-foreground">
+                              {CHANNELS.find((c) => c.id === ctrlChannel)?.label}: <span className="font-semibold text-foreground">{cs.state}</span>
+                              {elapsed !== null && ` — running ${elapsed}s`}
+                            </p>
+                          );
+                        })()}
+                      </>
+                    )}
+                  </CardContent>
+                </Card>
+              </div>
+            </div>
+          )}
         </>
       )}
     </div>

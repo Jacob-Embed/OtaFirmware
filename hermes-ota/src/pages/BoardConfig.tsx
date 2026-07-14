@@ -258,7 +258,7 @@ export default function BoardConfig() {
                         ))}
                         {isAuto && (
                           !isRunning ? (
-                            <Button size="sm" className="h-7 text-[10px] gap-1 bg-green-600 hover:bg-green-500 shrink-0" onClick={() => runAutoTimer(board.id, preset.id)}>
+                            <Button size="sm" className="h-7 text-[10px] gap-1 bg-slate-900 hover:bg-slate-800 text-white dark:bg-slate-100 dark:hover:bg-slate-200 dark:text-slate-900 shrink-0" onClick={() => runAutoTimer(board.id, preset.id)}>
                               <Play className="h-3 w-3" /> Run
                             </Button>
                           ) : (
@@ -350,7 +350,7 @@ export default function BoardConfig() {
                         Auto = runs automatically on Run click. Manual = delay only on toggle.
                       </p>
                     </div>
-                    <Button size="sm" className="bg-yellow-600 hover:bg-yellow-500 text-white w-full" onClick={handleSaveTimer} disabled={tOutputs.length === 0}><Save className="mr-1 h-3 w-3" /> Save Timer</Button>
+                    <Button size="sm" className="bg-slate-900 hover:bg-slate-800 text-white dark:bg-slate-100 dark:hover:bg-slate-200 dark:text-slate-900 w-full" onClick={handleSaveTimer} disabled={tOutputs.length === 0}><Save className="mr-1 h-3 w-3" /> Save Timer</Button>
                   </div>
                 )}
 
@@ -373,7 +373,7 @@ export default function BoardConfig() {
                         <Button variant="outline" size="sm" className="h-7 text-[10px]" onClick={() => setROutputs(p => [...p, { outputIndex: Number(rAddOut), value: rAddVal === "true" }])}><Plus className="mr-1 h-3 w-3" />Add</Button>
                       </div>
                     </div>
-                    <Button size="sm" className="bg-purple-600 hover:bg-purple-500 text-white w-full" onClick={handleSaveRule} disabled={rOutputs.length === 0}><Save className="mr-1 h-3 w-3" /> Save Rule</Button>
+                    <Button size="sm" className="bg-slate-900 hover:bg-slate-800 text-white dark:bg-slate-100 dark:hover:bg-slate-200 dark:text-slate-900 w-full" onClick={handleSaveRule} disabled={rOutputs.length === 0}><Save className="mr-1 h-3 w-3" /> Save Rule</Button>
                   </div>
                 )}
 

@@ -712,7 +712,7 @@ export function CanBusLoaderButton({ open: openProp, onOpenChange, hideTrigger }
                   </div>
                   <div className="flex gap-2">
                     {!loader.running ? (
-                      <Button size="sm" className="h-8 text-xs gap-1.5 bg-green-600 hover:bg-green-500" onClick={() => startLoader(loader.id)} disabled={!isConnected}>
+                      <Button size="sm" className="h-8 text-xs gap-1.5 bg-slate-900 hover:bg-slate-800 text-white dark:bg-slate-100 dark:hover:bg-slate-200 dark:text-slate-900" onClick={() => startLoader(loader.id)} disabled={!isConnected}>
                         <CheckCircle2 className="h-3.5 w-3.5" /> Start
                       </Button>
                     ) : (

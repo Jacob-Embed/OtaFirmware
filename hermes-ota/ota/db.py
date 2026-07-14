@@ -114,6 +114,7 @@ CREATE TABLE IF NOT EXISTS users (
     password_hash   TEXT      NOT NULL,
     created_at      DOUBLE PRECISION NOT NULL
 );
+ALTER TABLE users ADD COLUMN IF NOT EXISTS role TEXT NOT NULL DEFAULT 'operator';
 """
 
 
@@ -402,12 +403,13 @@ def get_ota_session(session_id: str) -> Optional[Dict[str, Any]]:
 
 # ── users ───────────────────────────────────────────────────────────────
 
-def create_user(username: str, password_hash: str) -> Dict[str, Any]:
+def create_user(username: str, password_hash: str, role: str = "operator") -> Dict[str, Any]:
     row = _q_one(
-        "INSERT INTO users (username, password_hash, created_at) VALUES (%s, %s, %s) RETURNING id, username, created_at",
-        (username, password_hash, time.time()),
+        "INSERT INTO users (username, password_hash, role, created_at) VALUES (%s, %s, %s, %s) "
+        "RETURNING id, username, role, created_at",
+        (username, password_hash, role, time.time()),
     )
-    audit("USER_SIGNUP", f"username={username}")
+    audit("USER_SIGNUP", f"username={username} role={role}")
     return dict(row) if row else {}
 
 
@@ -416,4 +418,4 @@ def get_user_by_username(username: str) -> Optional[Dict[str, Any]]:
 
 
 def get_user_by_id(user_id: int) -> Optional[Dict[str, Any]]:
-    return _q_one("SELECT id, username, created_at FROM users WHERE id=%s", (user_id,))
+    return _q_one("SELECT id, username, role, created_at FROM users WHERE id=%s", (user_id,))

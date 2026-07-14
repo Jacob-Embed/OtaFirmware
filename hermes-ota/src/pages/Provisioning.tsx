@@ -3,9 +3,8 @@ import {
   AlertTriangle,
   CheckCircle2,
   Circle,
-  RadioTower,
   RotateCcw,
-  ShieldAlert,
+  Upload,
   Wifi,
   WifiOff,
 } from "lucide-react";
@@ -17,13 +16,11 @@ import { Label } from "@/components/ui/label";
 import { toast } from "sonner";
 import { useTcpStream } from "@/hooks/useTcpStream";
 import { formatEndpoint } from "@/contexts/TcpContext";
+import { useBoards } from "@/contexts/BoardContext";
 
 /**
- * NodeID Provisioning Screen
- *
- * Implements the Hercules NodeID provisioning workflow per SRS ESS-ENG-SRS-003
- * §6.9 / §7.5 (UI-F-28..UI-F-33a) — the UID-based discover/assign/factory-reset
- * scheme, NOT a fixed-address single command.
+ * NodeID Provisioning Wizard — SRS ESS-ENG-SRS-003 §6.9/§7.5 (UI-F-28..UI-F-33a):
+ * UID-based discover/assign/factory-reset scheme, not a fixed-address command.
  *
  * Wire protocol (SRS §9 / Appendix B):
  *   TX  0x7F0 PROV_CMD  : [0xA4][round_nonce]                     DISCOVER
@@ -35,14 +32,13 @@ import { formatEndpoint } from "@/contexts/TcpContext";
  *                         [0xAA][target_node_id]                  RESET_ACK
  *                         [0xAB][target_node_id]                  RESET_NAK
  *
- * Step 3 (Verify) reuses the ordinary sequencer register channel (0x200+N /
- * 0x180+N) — a READ_REQUEST that gets any reply confirms the board is alive
- * and answering on its newly-assigned NodeID.
+ * Step 3 (Verify) reuses the sequencer register channel (0x200+N/0x180+N) — a
+ * READ_REQUEST that gets any reply confirms the board answers on its new NodeID.
+ *
+ * "Label" (Step 2) has no wire representation — it's a local operator-facing
+ * name, persisted via BoardContext's board_config (boardName), same field
+ * Board Config/Board Control display.
  */
-
-// ────────────────────────────────────────────────────────────────────────────
-// Protocol constants — match SRS §9 / Appendix B
-// ────────────────────────────────────────────────────────────────────────────
 
 const PROV_CMD_ID = 0x7f0;
 const PROV_ACK_ID = 0x7f1;
@@ -81,9 +77,14 @@ interface ProvLogEntry {
   message: string;
 }
 
-// ────────────────────────────────────────────────────────────────────────────
-// Frame helpers
-// ────────────────────────────────────────────────────────────────────────────
+interface BulkRow {
+  nodeId: number;
+  label: string;
+}
+
+interface BulkResult extends BulkRow {
+  status: "assigned" | "no board found" | "rejected" | "timeout";
+}
 
 function buildFrame(canId: number, bytes: number[], idWidth = 3): string {
   const id = canId.toString(16).toUpperCase().padStart(idWidth, "0");
@@ -103,12 +104,23 @@ function hexToBytes(hex: string): number[] {
   return out;
 }
 
-// ────────────────────────────────────────────────────────────────────────────
-// Page
-// ────────────────────────────────────────────────────────────────────────────
+function parseBulkCsv(text: string): BulkRow[] {
+  const rows: BulkRow[] = [];
+  for (const line of text.split(/\r?\n/)) {
+    const cells = line.split(",").map((c) => c.trim());
+    if (cells.length < 1 || !cells[0]) continue;
+    const nodeId = parseInt(cells[0], 10);
+    if (Number.isNaN(nodeId) || nodeId < 1 || nodeId > 100) continue; // skips header row too
+    rows.push({ nodeId, label: cells[1] || "" });
+  }
+  return rows;
+}
+
+const DARK_BTN = "bg-slate-900 hover:bg-slate-800 text-white dark:bg-slate-100 dark:hover:bg-slate-200 dark:text-slate-900";
 
 export default function Provisioning() {
   const { feed, status: tcpStatus, activeEndpoint, sendMessage } = useTcpStream();
+  const { updateConfig } = useBoards();
 
   const isConnected = useMemo(
     () =>
@@ -123,38 +135,41 @@ export default function Provisioning() {
 
   const [provLog, setProvLog] = useState<ProvLogEntry[]>([]);
   const addProvLog = useCallback((message: string) => {
-    setProvLog((prev) => [{ ts: new Date().toLocaleTimeString([], { hour12: false }), message }, ...prev].slice(0, 20));
+    setProvLog((prev) => [{ ts: new Date().toLocaleTimeString([], { hour12: false }), message }, ...prev].slice(0, 30));
   }, []);
 
-  // ── Step 1: Discover ────────────────────────────────────────────────
+  // ── Step 1: Scan ─────────────────────────────────────────────────────
   const [discovering, setDiscovering] = useState(false);
   const [discoveredUids, setDiscoveredUids] = useState<Map<string, number>>(new Map());
-  // Single field for the target UID — clicking a discovered chip fills it,
-  // typing does too. One source of truth instead of two states that could
-  // silently disagree about which UID is actually selected.
+  const discoveredUidsRef = useRef(discoveredUids);
+  useEffect(() => { discoveredUidsRef.current = discoveredUids; }, [discoveredUids]);
+
   const [uidInput, setUidInput] = useState("");
+  const uidInputRef = useRef(uidInput);
+  useEffect(() => { uidInputRef.current = uidInput; }, [uidInput]);
+  const effectiveUid = hexToBytes(uidInput).length === 4 ? uidInput.replace(/[^0-9a-fA-F]/g, "").toUpperCase() : null;
 
   const runDiscover = useCallback(async () => {
     if (!isConnected) { toast.error("Connect to the CAN bus first (Connect page)"); return; }
     setDiscovering(true);
     setDiscoveredUids(new Map());
-    addProvLog("Discovery started — 3 rounds, 1 s listen each (UI-F-28)");
+    setUidInput("");
+    addProvLog("Scan started — 3 rounds, 1 s listen each (UI-F-28)");
     for (let round = 1; round <= 3; round++) {
       const nonce = Math.floor(Math.random() * 256);
       await sendMessage(buildFrame(PROV_CMD_ID, [CMD_DISCOVER, nonce]));
       await new Promise((r) => setTimeout(r, 1000));
     }
     setDiscovering(false);
-    addProvLog("Discovery complete");
+    addProvLog(`Scan complete — ${discoveredUidsRef.current.size} board(s) found`);
   }, [isConnected, sendMessage, addProvLog]);
 
   // ── Step 2: Assign ──────────────────────────────────────────────────
   const [newNodeId, setNewNodeId] = useState(1);
+  const [labelInput, setLabelInput] = useState("");
   const [assignState, setAssignState] = useState<AssignState>("idle");
   const [assignNakReason, setAssignNakReason] = useState<number | null>(null);
   const assignWaiterRef = useRef<{ uid: string; newId: number; resolve: (r: "ack" | "nak") => void } | null>(null);
-
-  const effectiveUid = hexToBytes(uidInput).length === 4 ? uidInput.replace(/[^0-9a-fA-F]/g, "").toUpperCase() : null;
 
   // ── Step 3: Verify ──────────────────────────────────────────────────
   const [verify, setVerify] = useState<VerifyChecklist | null>(null);
@@ -177,21 +192,22 @@ export default function Provisioning() {
     addProvLog(online ? `NodeID ${nodeId} confirmed online` : `NodeID ${nodeId} did not respond on 0x${(CAN_RX_BASE + nodeId).toString(16).toUpperCase()} within 1000 ms`);
     if (online) toast.success(`Board provisioned as NodeID ${nodeId}`);
     else toast.warning(`NodeID ${nodeId} assigned, but not yet confirmed online — check manually`);
+    return online;
   }, [sendMessage, addProvLog]);
 
-  const runAssign = useCallback(async () => {
-    if (!effectiveUid) { toast.error("Select a discovered UID or enter one manually (4 bytes / 8 hex digits)"); return; }
+  // Shared by the manual Assign button and the bulk-provision runner.
+  const assignOne = useCallback(async (uid: string, nodeId: number, label: string): Promise<"ack" | "nak" | "timeout"> => {
     setAssignState("sending");
     setAssignNakReason(null);
     setVerify(null);
-    const uidBytes = hexToBytes(effectiveUid);
-    await sendMessage(buildFrame(PROV_CMD_ID, [CMD_ASSIGN, ...uidBytes, newNodeId]));
-    addProvLog(`Assign NodeID ${newNodeId} → UID ${effectiveUid} sent`);
+    const uidBytes = hexToBytes(uid);
+    await sendMessage(buildFrame(PROV_CMD_ID, [CMD_ASSIGN, ...uidBytes, nodeId]));
+    addProvLog(`Assign NodeID ${nodeId} → UID ${uid} sent`);
 
     const result = await new Promise<"ack" | "nak" | "timeout">((resolve) => {
-      assignWaiterRef.current = { uid: effectiveUid, newId: newNodeId, resolve: (r) => resolve(r) };
+      assignWaiterRef.current = { uid, newId: nodeId, resolve: (r) => resolve(r) };
       setTimeout(() => {
-        if (assignWaiterRef.current?.uid === effectiveUid && assignWaiterRef.current?.newId === newNodeId) {
+        if (assignWaiterRef.current?.uid === uid && assignWaiterRef.current?.newId === nodeId) {
           assignWaiterRef.current = null;
           resolve("timeout");
         }
@@ -200,8 +216,9 @@ export default function Provisioning() {
 
     setAssignState(result);
     if (result === "ack") {
-      addProvLog(`ASSIGN_ACK received for NodeID ${newNodeId}`);
-      runVerify(newNodeId);
+      addProvLog(`ASSIGN_ACK received for NodeID ${nodeId}`);
+      if (label.trim()) updateConfig(`Node ${nodeId}`, { boardName: label.trim() });
+      await runVerify(nodeId);
     } else if (result === "nak") {
       addProvLog(`ASSIGN_NAK received — ${ASSIGN_NAK_REASONS[assignNakReason ?? -1] ?? "unknown reason"}`);
       toast.error("Assign rejected by board");
@@ -209,7 +226,56 @@ export default function Provisioning() {
       addProvLog(`Assign timed out — no ACK/NAK within 2000 ms`);
       toast.warning("No response — retry?");
     }
-  }, [effectiveUid, newNodeId, sendMessage, addProvLog, runVerify, assignNakReason]);
+    return result;
+  }, [sendMessage, addProvLog, runVerify, assignNakReason, updateConfig]);
+
+  const runAssign = useCallback(() => {
+    if (!effectiveUid) { toast.error("Select a scanned UID or enter one manually (4 bytes / 8 hex digits)"); return; }
+    assignOne(effectiveUid, newNodeId, labelInput);
+  }, [effectiveUid, newNodeId, labelInput, assignOne]);
+
+  // ── Bulk Provision (CSV) ────────────────────────────────────────────
+  const bulkFileInputRef = useRef<HTMLInputElement>(null);
+  const [bulkRunning, setBulkRunning] = useState(false);
+  const [bulkResults, setBulkResults] = useState<BulkResult[]>([]);
+
+  const runBulkProvision = useCallback(async (rows: BulkRow[]) => {
+    if (!isConnected) { toast.error("Connect to the CAN bus first (Connect page)"); return; }
+    if (rows.length === 0) { toast.error("CSV has no valid NodeID rows"); return; }
+    setBulkRunning(true);
+    setBulkResults([]);
+    addProvLog(`Bulk provision started — ${rows.length} board(s) queued from CSV`);
+    const usedUids = new Set<string>();
+
+    for (const row of rows) {
+      addProvLog(`Bulk: scanning for a new board for NodeID ${row.nodeId}${row.label ? ` (${row.label})` : ""}…`);
+      await runDiscover();
+      const candidate = [...discoveredUidsRef.current.keys()].find((u) => !usedUids.has(u));
+      if (!candidate) {
+        addProvLog(`Bulk: no unassigned board found for NodeID ${row.nodeId} — skipped`);
+        setBulkResults((prev) => [...prev, { ...row, status: "no board found" }]);
+        continue;
+      }
+      usedUids.add(candidate);
+      setUidInput(candidate);
+      setNewNodeId(row.nodeId);
+      setLabelInput(row.label);
+      const result = await assignOne(candidate, row.nodeId, row.label);
+      setBulkResults((prev) => [...prev, { ...row, status: result === "ack" ? "assigned" : result === "nak" ? "rejected" : "timeout" }]);
+    }
+    setBulkRunning(false);
+    addProvLog("Bulk provision complete");
+  }, [isConnected, addProvLog, runDiscover, assignOne]);
+
+  const onBulkFileChosen = useCallback((e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+    file.text().then((text) => {
+      const rows = parseBulkCsv(text);
+      runBulkProvision(rows);
+    });
+  }, [runBulkProvision]);
 
   // ── Factory Reset ───────────────────────────────────────────────────
   const [resetNodeId, setResetNodeId] = useState(1);
@@ -323,11 +389,19 @@ export default function Provisioning() {
     }
     lastProcessedTsRef.current = maxTs;
     if (uidsNow.size > 0) {
+      const merged = new Set([...discoveredUidsRef.current.keys(), ...uidsNow.keys()]);
       setDiscoveredUids((prev) => {
         const next = new Map(prev);
         for (const [uid, ts] of uidsNow) next.set(uid, ts);
         return next;
       });
+      // First (and so-far only) board found this scan — select it automatically
+      // instead of making the operator click its chip.
+      if (!uidInputRef.current && merged.size === 1) {
+        const onlyUid = [...merged][0];
+        setUidInput(onlyUid);
+        addProvLog(`Board found — UID ${onlyUid} selected for assignment`);
+      }
     }
   }, [feed]);
 
@@ -338,12 +412,7 @@ export default function Provisioning() {
     <div className="space-y-4">
       {/* Header */}
       <div className="flex justify-between items-center flex-wrap gap-2">
-        <div>
-          <h1 className="text-2xl font-bold tracking-tight">Provisioning</h1>
-          <p className="text-muted-foreground text-sm">
-            Per SRS §6.9/§7.5 — one-time NodeID assignment via UID discovery, plus Factory Reset.
-          </p>
-        </div>
+        <h1 className="text-2xl font-bold tracking-tight">Provisioning Wizard</h1>
         <Badge
           variant="outline"
           className={`text-[10px] font-mono ${
@@ -355,139 +424,159 @@ export default function Provisioning() {
         </Badge>
       </div>
 
-      {/* Step 1: Discover */}
-      <Card className="glass-card">
-        <CardHeader className="pb-3">
-          <CardTitle className="text-base flex items-center gap-2">
-            <RadioTower className="h-4 w-4 text-primary" /> Step 1 — Discover
-          </CardTitle>
-        </CardHeader>
-        <CardContent className="space-y-3">
-          <div className="flex items-center gap-3">
-            <Button size="sm" onClick={runDiscover} disabled={discovering || !isConnected}>
-              {discovering ? "Discovering… (3 s)" : "Discover"}
-            </Button>
-            <Badge variant="outline" className="text-[10px] font-mono">
-              Found: {discoveredUids.size}
-            </Badge>
-          </div>
-          {discoveredUids.size > 0 && (
-            <div className="flex flex-wrap gap-2">
-              {[...discoveredUids.keys()].map((uid) => (
-                <button
-                  key={uid}
-                  onClick={() => setUidInput(uid)}
-                  className={`px-3 py-1.5 rounded-md border text-xs font-mono transition-colors ${
-                    uidInput === uid ? "border-primary bg-primary/10 text-primary" : "border-border/30 hover:bg-accent/30"
-                  }`}
-                >
-                  {uid}
-                </button>
-              ))}
+      {/* Steps 1-2-3 */}
+      <Card>
+        <CardContent className="p-0">
+          <div className="grid grid-cols-1 md:grid-cols-3 divide-y md:divide-y-0 md:divide-x divide-border">
+            {/* Step 1 — Scan */}
+            <div className="p-4 space-y-3">
+              <div>
+                <p className="text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">Step 1</p>
+                <h3 className="text-sm font-semibold">Scan for board</h3>
+              </div>
+              <Button size="sm" className={DARK_BTN} onClick={runDiscover} disabled={discovering || !isConnected}>
+                {discovering ? "Scanning… (3 s)" : "Scan"}
+              </Button>
+              {discoveredUids.size === 0 ? (
+                <p className="text-xs text-muted-foreground">
+                  {discovering ? "Listening for unprovisioned boards…" : "No unprovisioned board detected"}
+                </p>
+              ) : (
+                <div className="flex flex-wrap gap-1.5">
+                  {[...discoveredUids.keys()].map((uid) => (
+                    <button
+                      key={uid}
+                      onClick={() => setUidInput(uid)}
+                      className={`px-2.5 py-1 rounded-md border text-[11px] font-mono transition-colors ${
+                        uidInput === uid ? "border-primary bg-primary/10 text-primary" : "border-border hover:bg-accent/40"
+                      }`}
+                    >
+                      {uid}
+                    </button>
+                  ))}
+                </div>
+              )}
             </div>
-          )}
-          <p className="text-[10px] text-muted-foreground">
-            Multi-round UID discovery (SRS UI-F-28): each unprovisioned board replies after a UID- and
-            round-nonce-derived backoff, so several new boards resolve without colliding.
-          </p>
+
+            {/* Step 2 — Assign */}
+            <div className="p-4 space-y-3">
+              <div>
+                <p className="text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">Step 2</p>
+                <h3 className="text-sm font-semibold">Assign Node</h3>
+              </div>
+              <div className="space-y-2">
+                <div>
+                  <Label className="text-[10px] text-muted-foreground mb-1 block">Available NodeID</Label>
+                  <Input
+                    type="number"
+                    min={1}
+                    max={100}
+                    value={newNodeId}
+                    onChange={(e) => setNewNodeId(Math.min(100, Math.max(1, parseInt(e.target.value, 10) || 1)))}
+                    className="h-8 text-xs font-mono"
+                  />
+                </div>
+                <div>
+                  <Label className="text-[10px] text-muted-foreground mb-1 block">Label</Label>
+                  <Input
+                    value={labelInput}
+                    onChange={(e) => setLabelInput(e.target.value)}
+                    placeholder={`Loom-${newNodeId}`}
+                    className="h-8 text-xs"
+                  />
+                </div>
+              </div>
+              <Button size="sm" className={DARK_BTN} onClick={runAssign} disabled={!effectiveUid || assignState === "sending"}>
+                {assignState === "sending" ? "Assigning…" : "Assign NodeID"}
+              </Button>
+              {assignState === "nak" && (
+                <div className="flex items-center gap-1.5 text-[10px] text-destructive">
+                  <AlertTriangle className="h-3 w-3" /> Rejected — {ASSIGN_NAK_REASONS[assignNakReason ?? -1] ?? "unknown reason"}
+                </div>
+              )}
+              {assignState === "timeout" && (
+                <div className="flex items-center gap-2">
+                  <span className="text-[10px] text-amber-600">No response within 2000 ms.</span>
+                  <Button size="sm" variant="outline" className="h-6 text-[10px]" onClick={runAssign}>Retry</Button>
+                </div>
+              )}
+            </div>
+
+            {/* Step 3 — Verify */}
+            <div className="p-4 space-y-3">
+              <div>
+                <p className="text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">Step 3</p>
+                <h3 className="text-sm font-semibold">Verify</h3>
+              </div>
+              {!verify ? (
+                <p className="text-xs text-muted-foreground">Runs automatically after a successful assign.</p>
+              ) : (
+                <div className="space-y-2 text-xs">
+                  <div className="flex items-center gap-2">
+                    {verify.ackReceived ? <CheckCircle2 className="h-3.5 w-3.5 text-success" /> : <Circle className="h-3.5 w-3.5 text-muted-foreground" />}
+                    ACK received
+                  </div>
+                  <div className="flex items-center gap-2">
+                    {verify.rebooted ? <CheckCircle2 className="h-3.5 w-3.5 text-success" /> : <Circle className="h-3.5 w-3.5 text-muted-foreground" />}
+                    Board rebooted
+                  </div>
+                  <div className="flex items-center gap-2">
+                    {verify.onlineConfirmed === true && <CheckCircle2 className="h-3.5 w-3.5 text-success" />}
+                    {verify.onlineConfirmed === false && <AlertTriangle className="h-3.5 w-3.5 text-destructive" />}
+                    {verify.onlineConfirmed === null && <Circle className="h-3.5 w-3.5 text-muted-foreground animate-pulse" />}
+                    Board online
+                  </div>
+                </div>
+              )}
+            </div>
+          </div>
         </CardContent>
       </Card>
 
-      {/* Step 2: Assign */}
-      <Card className="glass-card">
-        <CardHeader className="pb-3">
-          <CardTitle className="text-base flex items-center gap-2">
-            <CheckCircle2 className="h-4 w-4 text-primary" /> Step 2 — Assign
-          </CardTitle>
-        </CardHeader>
-        <CardContent className="space-y-3">
-          <div className="flex flex-wrap items-end gap-3">
-            <div>
-              <Label className="text-[9px] uppercase font-bold text-muted-foreground mb-1 block">
-                UID (click a discovered chip above, or type one)
-              </Label>
-              <Input
-                value={uidInput}
-                onChange={(e) => setUidInput(e.target.value)}
-                placeholder="e.g. A3F2C1D0"
-                className="h-8 text-xs font-mono w-40"
-              />
-            </div>
-            <div>
-              <Label className="text-[9px] uppercase font-bold text-muted-foreground mb-1 block">New NodeID (1–100)</Label>
-              <Input
-                type="number"
-                min={1}
-                max={100}
-                value={newNodeId}
-                onChange={(e) => setNewNodeId(Math.min(100, Math.max(1, parseInt(e.target.value, 10) || 1)))}
-                className="h-8 text-xs font-mono w-24"
-              />
-            </div>
-            <Button size="sm" onClick={runAssign} disabled={!effectiveUid || assignState === "sending"}>
-              {assignState === "sending" ? "Assigning…" : "Assign NodeID"}
-            </Button>
-          </div>
-          {assignState === "nak" && (
-            <div className="flex items-center gap-1.5 text-[10px] text-destructive">
-              <AlertTriangle className="h-3 w-3" /> ASSIGN_NAK — {ASSIGN_NAK_REASONS[assignNakReason ?? -1] ?? "unknown reason"}
-            </div>
-          )}
-          {assignState === "timeout" && (
-            <div className="flex items-center gap-2">
-              <span className="text-[10px] text-amber-500">No ACK/NAK within 2000 ms.</span>
-              <Button size="sm" variant="outline" className="h-6 text-[10px]" onClick={runAssign}>Retry</Button>
-            </div>
-          )}
-        </CardContent>
-      </Card>
-
-      {/* Step 3: Verify */}
-      <Card className="glass-card">
-        <CardHeader className="pb-3">
-          <CardTitle className="text-base flex items-center gap-2">
-            <CheckCircle2 className="h-4 w-4 text-primary" /> Step 3 — Verify
-          </CardTitle>
-        </CardHeader>
-        <CardContent>
-          {!verify ? (
-            <p className="text-xs text-muted-foreground">Runs automatically after a successful Assign.</p>
-          ) : (
-            <div className="space-y-1.5 text-xs">
-              <div className="flex items-center gap-2">
-                {verify.ackReceived ? <CheckCircle2 className="h-3.5 w-3.5 text-success" /> : <Circle className="h-3.5 w-3.5 text-muted-foreground" />}
-                ASSIGN_ACK received
+      {/* Bulk Provision (CSV) */}
+      <div className="flex items-center gap-3">
+        <input ref={bulkFileInputRef} type="file" accept=".csv,text/csv" className="hidden" onChange={onBulkFileChosen} />
+        <Button
+          size="sm"
+          variant="outline"
+          onClick={() => bulkFileInputRef.current?.click()}
+          disabled={bulkRunning || !isConnected}
+        >
+          <Upload className="mr-1.5 h-3.5 w-3.5" />
+          {bulkRunning ? "Bulk provisioning…" : "Bulk Provision (CSV)"}
+        </Button>
+        <span className="text-[11px] text-muted-foreground">CSV columns: NodeID, Label — one unprovisioned board per row, scanned sequentially</span>
+      </div>
+      {bulkResults.length > 0 && (
+        <Card>
+          <CardContent className="p-3 space-y-1">
+            {bulkResults.map((r, i) => (
+              <div key={i} className="flex items-center gap-2 text-[11px] font-mono">
+                {r.status === "assigned" ? (
+                  <CheckCircle2 className="h-3 w-3 text-success shrink-0" />
+                ) : (
+                  <AlertTriangle className="h-3 w-3 text-destructive shrink-0" />
+                )}
+                <span>NodeID {r.nodeId}{r.label ? ` (${r.label})` : ""} — {r.status}</span>
               </div>
-              <div className="flex items-center gap-2">
-                {verify.rebooted ? <CheckCircle2 className="h-3.5 w-3.5 text-success" /> : <Circle className="h-3.5 w-3.5 text-muted-foreground" />}
-                Board rebooted (600 ms)
-              </div>
-              <div className="flex items-center gap-2">
-                {verify.onlineConfirmed === true && <CheckCircle2 className="h-3.5 w-3.5 text-success" />}
-                {verify.onlineConfirmed === false && <AlertTriangle className="h-3.5 w-3.5 text-destructive" />}
-                {verify.onlineConfirmed === null && <Circle className="h-3.5 w-3.5 text-muted-foreground animate-pulse" />}
-                Board online with new NodeID
-              </div>
-            </div>
-          )}
-        </CardContent>
-      </Card>
+            ))}
+          </CardContent>
+        </Card>
+      )}
 
       {/* Factory Reset */}
-      <Card className="glass-card border-destructive/20">
+      <Card>
         <CardHeader className="pb-3">
-          <CardTitle className="text-base flex items-center gap-2">
-            <ShieldAlert className="h-4 w-4 text-destructive" /> Factory Reset
-          </CardTitle>
+          <CardTitle className="text-base">Factory Reset</CardTitle>
         </CardHeader>
         <CardContent className="space-y-3">
-          <p className="text-[10px] text-muted-foreground">
+          <p className="text-[11px] text-muted-foreground">
             Works even on an already-provisioned board (UI-F-33a). Erases its flash-stored NodeID and
             timing calibration back to firmware defaults — it must be re-discovered and re-assigned afterward.
           </p>
           <div className="flex items-end gap-3">
             <div>
-              <Label className="text-[9px] uppercase font-bold text-muted-foreground mb-1 block">Target NodeID</Label>
+              <Label className="text-[10px] text-muted-foreground mb-1 block">Target NodeID</Label>
               <Input
                 type="number"
                 min={1}
@@ -502,19 +591,19 @@ export default function Provisioning() {
               {resetState === "sending" ? "Resetting…" : "Factory Reset"}
             </Button>
           </div>
-          {resetState === "nak" && <p className="text-[10px] text-destructive">RESET_NAK — board rejected the reset.</p>}
-          {resetState === "timeout" && <p className="text-[10px] text-amber-500">No ACK/NAK within 2000 ms.</p>}
+          {resetState === "nak" && <p className="text-[10px] text-destructive">Rejected — board NAK'd the reset.</p>}
+          {resetState === "timeout" && <p className="text-[10px] text-amber-600">No response within 2000 ms.</p>}
         </CardContent>
       </Card>
 
-      {/* Provisioning Log */}
-      <Card className="glass-card">
+      {/* Operations Log */}
+      <Card>
         <CardHeader className="pb-3">
-          <CardTitle className="text-base">Provisioning Log</CardTitle>
+          <CardTitle className="text-base">Operations Log</CardTitle>
         </CardHeader>
         <CardContent>
           {provLog.length === 0 ? (
-            <p className="text-xs text-muted-foreground">No operations yet.</p>
+            <p className="text-xs text-muted-foreground">System ready.</p>
           ) : (
             <div className="space-y-1 max-h-64 overflow-y-auto">
               {provLog.map((entry, i) => (

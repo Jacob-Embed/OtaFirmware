@@ -4,13 +4,11 @@ import {
   CheckCircle2,
   Circle,
   CircleDot,
-  Cpu,
   Download,
   HelpCircle,
   Loader2,
-  RefreshCw,
   Save,
-  SlidersHorizontal,
+  Send,
   Upload,
   Wifi,
   WifiOff,
@@ -23,6 +21,7 @@ import { Label } from "@/components/ui/label";
 import { Progress } from "@/components/ui/progress";
 import { Checkbox } from "@/components/ui/checkbox";
 import { ScrollArea } from "@/components/ui/scroll-area";
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import {
   Select,
   SelectContent,
@@ -41,10 +40,11 @@ import { formatEndpoint } from "@/contexts/TcpContext";
  * (cutter_delay, tailend_delay, threading_on, suction_off, yb_delay, ack_delay)
  * per board and channel.
  *
- *   Per-Board panel : NodeID + channel select, 6 register editors with
- *                     ✓ Saved / ● Modified / ? Unknown badges, Read All / Write All.
- *   Bulk panel      : multi-select boards, channel select, per-register
- *                     checkboxes + values, Write Bulk with sequence-active gate.
+ * Single Board Registers table shows/edits the currently selected board's
+ * six registers. Bulk Configuration replicates whichever of those SAME
+ * values are checked out to any number of other boards on the same channel
+ * — one shared source of truth for "what to write", not a separate set of
+ * bulk-only values to keep in sync.
  *
  * Wire protocol (SRS §9.2):
  *   TX 0x200+N : [ch][reg][cmd][val_hi][val_lo][0][0][0]
@@ -86,6 +86,10 @@ const REG_MAX = 600;          // SRS UI-F-23: ×10 ms units, range 0–600
 const READ_GAP_MS  = 5;       // UI-F-21
 const WRITE_GAP_MS = 2;       // UI-F-22
 const VERIFY_TIMEOUT_MS = 600;
+const READ_RETRY_ATTEMPTS = 3;     // CAN reads have no ack — a single pass
+const READ_CONFIRM_WAIT_MS = 400;  // silently drops some responses often
+                                    // enough that Read All needed 2-3 manual
+                                    // clicks before; retry only what's missing.
 
 const CHANNELS: { id: number; label: string }[] = [
   { id: 0, label: "J11" },
@@ -101,10 +105,16 @@ const CHANNELS: { id: number; label: string }[] = [
 type RegStatus = "unknown" | "saved" | "modified";
 
 interface RegState {
-  value: number;        // current spinner value (what would be written)
-  savedValue: number;   // value last confirmed by READ_RESPONSE
+  text: string;          // exactly what's shown in the input, incl. mid-edit
+                          // states (empty while backspacing, "-" while typing
+                          // a negative number, etc.) — never snapped back to
+                          // `value` while the field is being edited, or every
+                          // clear-to-retype attempt would immediately revert
+                          // to the old number and the field would look stuck.
+  value: number;          // last successfully parsed value (what would be written)
+  savedValue: number;    // value last confirmed by READ_RESPONSE
   status: RegStatus;
-  invalid: boolean;     // out-of-range flag for UI-F-23 red border
+  invalid: boolean;       // out-of-range flag for UI-F-23 red border
 }
 
 type RegKey = string; // `${nid}/${ch}/${reg}`
@@ -113,6 +123,7 @@ const keyOf = (nid: number, ch: number, reg: number): RegKey =>
   `${nid}/${ch}/${reg}`;
 
 const blankReg = (): RegState => ({
+  text: "0",
   value: 0,
   savedValue: 0,
   status: "unknown",
@@ -183,22 +194,7 @@ export default function TimingConfig() {
   // Any-channel "sequence active" per board for UI-F-26 bulk gate.
   const [activeNodes, setActiveNodes] = useState<Map<number, Set<number>>>(new Map());
 
-  // Manual NodeID fallback for boards not yet on the wire.
-  const [fleetText, setFleetText] = useState("");
-  const manualIds = useMemo(() => {
-    const set = new Set<number>();
-    for (const raw of fleetText.split(/[\s,]+/)) {
-      const n = parseInt(raw, 10);
-      if (!Number.isNaN(n) && n >= 1 && n <= 100) set.add(n);
-    }
-    return set;
-  }, [fleetText]);
-
-  const fleetIds = useMemo(() => {
-    const set = new Set<number>(discoveredIds);
-    for (const n of manualIds) set.add(n);
-    return [...set].sort((a, b) => a - b);
-  }, [discoveredIds, manualIds]);
+  const fleetIds = useMemo(() => [...discoveredIds].sort((a, b) => a - b), [discoveredIds]);
 
   // 2 Hz heartbeat so online window slides.
   const [, forceTick] = useState(0);
@@ -216,7 +212,7 @@ export default function TimingConfig() {
     return set;
   }, [lastSeenByNode]);
 
-  // ── Per-Board selection ────────────────────────────────────────────
+  // ── Per-Board selection — also the source board/channel for bulk writes ──
   const [selectedNode, setSelectedNode] = useState<number>(1);
   const [selectedCh,   setSelectedCh]   = useState<number>(0);
 
@@ -227,12 +223,8 @@ export default function TimingConfig() {
 
   // ── Bulk panel state ───────────────────────────────────────────────
   const [bulkSelected, setBulkSelected]   = useState<Set<number>>(new Set());
-  const [bulkChannel,  setBulkChannel]    = useState<number>(0);
   const [bulkRegs,     setBulkRegs]       = useState<Record<number, boolean>>(
     () => Object.fromEntries(REG_IDS.map((r) => [r, true])),
-  );
-  const [bulkValues,   setBulkValues]     = useState<Record<number, string>>(
-    () => Object.fromEntries(REG_IDS.map((r) => [r, ""])),
   );
   const [bulkRunning,  setBulkRunning]    = useState(false);
   const [bulkProgress, setBulkProgress]   = useState({ done: 0, total: 0 });
@@ -248,6 +240,10 @@ export default function TimingConfig() {
   // instead — a property of the frame's content, unaffected by the array
   // reshuffling underneath it.
   const lastProcessedTsRef = useRef(0);
+  // Stamped whenever a READ_RESPONSE for a given reg key is actually
+  // processed — lets readRegsWithRetry tell "no response yet" apart from
+  // "response arrived before this attempt even started".
+  const lastRegResponseTsRef = useRef<Map<RegKey, number>>(new Map());
   useEffect(() => {
     if (feed.length === 0) return;
 
@@ -332,6 +328,10 @@ export default function TimingConfig() {
     }
 
     if (regUpdates.length > 0) {
+      const now = Date.now();
+      for (const u of regUpdates) {
+        lastRegResponseTsRef.current.set(keyOf(u.nid, u.ch, u.reg), now);
+      }
       setRegs((prev) => {
         const next = new Map(prev);
         for (const u of regUpdates) {
@@ -345,6 +345,7 @@ export default function TimingConfig() {
           const newValue = operatorEdit ? cur.value : u.value;
           const status: RegStatus = operatorEdit && newValue !== u.value ? "modified" : "saved";
           next.set(k, {
+            text: String(newValue),
             value: newValue,
             savedValue: u.value,
             status,
@@ -382,6 +383,21 @@ export default function TimingConfig() {
     [regs],
   );
 
+  // Mark a register "Saved" the instant a write is sent, instead of leaving
+  // it on "Modified" until the verify-read round trip completes a moment
+  // later. The verify read (UI-F-22) still runs the same as before and will
+  // correct this immediately if the board's actual value ever disagrees —
+  // this is only optimistic for the common case where the write just works.
+  const markOptimisticallySaved = useCallback((nid: number, ch: number, reg: number, value: number) => {
+    setRegs((prev) => {
+      const next = new Map(prev);
+      const k = keyOf(nid, ch, reg);
+      const cur = next.get(k) ?? blankReg();
+      next.set(k, { ...cur, savedValue: value, status: "saved" });
+      return next;
+    });
+  }, []);
+
   const updateRegLocal = useCallback(
     (nid: number, ch: number, reg: number, raw: string) => {
       const trimmed = raw.trim();
@@ -390,18 +406,23 @@ export default function TimingConfig() {
         const next = new Map(prev);
         const k = keyOf(nid, ch, reg);
         const cur = next.get(k) ?? blankReg();
-        const value = Number.isFinite(parsed) ? Math.trunc(parsed) : cur.value;
+        // `text` always reflects exactly what was typed — including a blank
+        // or partial string mid-edit — so the field never snaps back to the
+        // old value before the user finishes typing a new one. `value` only
+        // updates when the text parses to a real number, and otherwise keeps
+        // the last valid one (that's what Write actually sends).
         const invalid =
           !Number.isFinite(parsed) ||
           parsed < REG_MIN || parsed > REG_MAX ||
           !Number.isInteger(parsed);
+        const value = Number.isFinite(parsed) ? Math.trunc(parsed) : cur.value;
         const status: RegStatus =
           cur.status === "unknown" && cur.savedValue === 0 && value === cur.savedValue
             ? "unknown"
-            : value === cur.savedValue
+            : value === cur.savedValue && !invalid
               ? "saved"
               : "modified";
-        next.set(k, { value, savedValue: cur.savedValue, status, invalid });
+        next.set(k, { text: raw, value, savedValue: cur.savedValue, status, invalid });
         return next;
       });
     },
@@ -431,18 +452,47 @@ export default function TimingConfig() {
     [sendOne],
   );
 
+  // Sends READ_REQUEST for the given registers and waits for an RX-confirmed
+  // response, retrying only whichever registers stayed silent — a single
+  // pass drops responses often enough (no ack in this protocol) that Read
+  // All used to need 2-3 manual clicks before every register came back.
+  const readRegsWithRetry = useCallback(
+    async (nid: number, ch: number, regsToRead: number[]): Promise<{ confirmed: number[]; missing: number[] }> => {
+      const pending = new Set(regsToRead);
+      for (let attempt = 1; attempt <= READ_RETRY_ATTEMPTS && pending.size > 0; attempt++) {
+        const startTs = Date.now();
+        for (const reg of pending) {
+          await readOne(nid, ch, reg);
+          await sleep(READ_GAP_MS);
+        }
+        await sleep(READ_CONFIRM_WAIT_MS);
+        for (const reg of [...pending]) {
+          const ts = lastRegResponseTsRef.current.get(keyOf(nid, ch, reg));
+          if (ts && ts >= startTs) pending.delete(reg);
+        }
+      }
+      return {
+        confirmed: regsToRead.filter((r) => !pending.has(r)),
+        missing: [...pending],
+      };
+    },
+    [readOne],
+  );
+
   // ── Per-Board actions (UI-F-21, UI-F-22) ────────────────────────────
   const onReadAll = useCallback(async () => {
     if (!isConnected) return toast.error("CAN not connected");
-    let ok = 0;
-    for (const reg of REG_IDS) {
-      if (await readOne(selectedNode, selectedCh, reg)) ok++;
-      await sleep(READ_GAP_MS);
+    const { confirmed, missing } = await readRegsWithRetry(selectedNode, selectedCh, [...REG_IDS]);
+    if (missing.length > 0) {
+      toast.warning(`Read All — ${confirmed.length}/${REG_IDS.length} confirmed`, {
+        description: `No response for: ${missing.map(regLabel).join(", ")}`,
+      });
+    } else {
+      toast.success(`Read All — ${REG_IDS.length}/${REG_IDS.length} confirmed`, {
+        description: `Node ${selectedNode} · ${channelLabel(selectedCh)}`,
+      });
     }
-    toast.success(`Read All — ${ok}/${REG_IDS.length} requests sent`, {
-      description: `Node ${selectedNode} · ${channelLabel(selectedCh)}`,
-    });
-  }, [isConnected, readOne, selectedNode, selectedCh]);
+  }, [isConnected, readRegsWithRetry, selectedNode, selectedCh]);
 
   const onWriteAll = useCallback(async () => {
     if (!isConnected) return toast.error("CAN not connected");
@@ -459,21 +509,59 @@ export default function TimingConfig() {
     let sent = 0;
     for (const reg of REG_IDS) {
       const r = getReg(selectedNode, selectedCh, reg);
-      if (await writeOne(selectedNode, selectedCh, reg, r.value)) sent++;
+      if (await writeOne(selectedNode, selectedCh, reg, r.value)) {
+        sent++;
+        markOptimisticallySaved(selectedNode, selectedCh, reg, r.value);
+      }
       await sleep(WRITE_GAP_MS);
     }
-    // Verification reads (UI-F-22)
+    // Verification reads (UI-F-22) — still run to correct the optimistic
+    // "Saved" above if the board's real value ever disagrees; retried the
+    // same way as Read All so a dropped response doesn't leave a register
+    // stuck showing stale/blank state after a write that actually worked.
     await sleep(VERIFY_TIMEOUT_MS);
-    for (const reg of REG_IDS) {
-      await readOne(selectedNode, selectedCh, reg);
-      await sleep(READ_GAP_MS);
-    }
-    toast.success(`Write All — ${sent}/${REG_IDS.length} sent`, {
-      description: `Node ${selectedNode} · ${channelLabel(selectedCh)} · verify reads queued`,
+    const { missing } = await readRegsWithRetry(selectedNode, selectedCh, [...REG_IDS]);
+    toast.success(`Write All — ${sent}/${REG_IDS.length} sent${missing.length ? `, ${missing.length} unconfirmed` : ""}`, {
+      description: `Node ${selectedNode} · ${channelLabel(selectedCh)}`,
     });
-  }, [isConnected, getReg, writeOne, readOne, selectedNode, selectedCh]);
+  }, [isConnected, getReg, writeOne, readRegsWithRetry, selectedNode, selectedCh, markOptimisticallySaved]);
+
+  // ── Individual (single-register) read/write — the mass Read All/Write
+  // All above always touch every register; these let the operator target
+  // just one, e.g. to check/update a single value without re-sending the
+  // other five (and re-triggering their own verify-read round trips).
+  const onReadOne = useCallback(async (reg: number) => {
+    if (!isConnected) return toast.error("CAN not connected");
+    const { confirmed } = await readRegsWithRetry(selectedNode, selectedCh, [reg]);
+    if (confirmed.length > 0) {
+      toast.success(`Read ${regLabel(reg)} confirmed`, { description: `Node ${selectedNode} · ${channelLabel(selectedCh)}` });
+    } else {
+      toast.error(`Read ${regLabel(reg)} — no response after ${READ_RETRY_ATTEMPTS} attempts`);
+    }
+  }, [isConnected, readRegsWithRetry, selectedNode, selectedCh]);
+
+  const onWriteOne = useCallback(async (reg: number) => {
+    if (!isConnected) return toast.error("CAN not connected");
+    const r = getReg(selectedNode, selectedCh, reg);
+    if (r.invalid || r.value < REG_MIN || r.value > REG_MAX) {
+      return toast.error("Cannot write — invalid register value", {
+        description: `${regLabel(reg)} out of range (${REG_MIN}–${REG_MAX})`,
+      });
+    }
+    const ok = await writeOne(selectedNode, selectedCh, reg, r.value);
+    if (!ok) return toast.error(`Write ${regLabel(reg)} failed to send`);
+    markOptimisticallySaved(selectedNode, selectedCh, reg, r.value);
+    await sleep(VERIFY_TIMEOUT_MS);
+    const { confirmed } = await readRegsWithRetry(selectedNode, selectedCh, [reg]);
+    toast.success(`Wrote ${regLabel(reg)} = ${r.value}${confirmed.length ? "" : " (unconfirmed)"}`, {
+      description: `Node ${selectedNode} · ${channelLabel(selectedCh)}`,
+    });
+  }, [isConnected, getReg, writeOne, readRegsWithRetry, selectedNode, selectedCh, markOptimisticallySaved]);
 
   // ── Bulk actions (UI-F-25, UI-F-26) ────────────────────────────────
+  // Replicates the currently-displayed Single Board Register VALUES (for
+  // whichever registers are checked) out to every selected board, on the
+  // same channel — one shared source of truth, not a separate value set.
   const toggleBulkBoard = useCallback((nid: number) => {
     setBulkSelected((prev) => {
       const next = new Set(prev);
@@ -496,13 +584,11 @@ export default function TimingConfig() {
     const regsToWrite = REG_IDS.filter((r) => bulkRegs[r]);
     if (regsToWrite.length === 0) return toast.error("Select at least one register");
 
-    // Validate all values (UI-F-23)
-    const invalid = regsToWrite.filter((r) => {
-      const v = Number((bulkValues[r] ?? "").trim());
-      return !Number.isFinite(v) || !Number.isInteger(v) || v < REG_MIN || v > REG_MAX;
-    });
+    // UI-F-23: never transmit an out-of-range value, sourced from the
+    // Single Board table for the currently selected node/channel.
+    const invalid = regsToWrite.filter((r) => getReg(selectedNode, selectedCh, r).invalid);
     if (invalid.length > 0) {
-      return toast.error("Invalid bulk values", {
+      return toast.error("Cannot bulk-write — invalid register value", {
         description: `Out of range (${REG_MIN}–${REG_MAX}): ${invalid.map(regLabel).join(", ")}`,
       });
     }
@@ -516,7 +602,7 @@ export default function TimingConfig() {
     }
 
     const valuesByReg: Record<number, number> = {};
-    for (const r of regsToWrite) valuesByReg[r] = Number(bulkValues[r]);
+    for (const r of regsToWrite) valuesByReg[r] = getReg(selectedNode, selectedCh, r).value;
 
     setBulkRunning(true);
     setBulkResults([]);
@@ -528,21 +614,20 @@ export default function TimingConfig() {
       let allOk = true;
       const failed: number[] = [];
       for (const reg of regsToWrite) {
-        const ok = await writeOne(nid, bulkChannel, reg, valuesByReg[reg]);
-        if (!ok) { allOk = false; failed.push(reg); }
+        const ok = await writeOne(nid, selectedCh, reg, valuesByReg[reg]);
+        if (ok) markOptimisticallySaved(nid, selectedCh, reg, valuesByReg[reg]);
+        else { allOk = false; failed.push(reg); }
         await sleep(WRITE_GAP_MS);
       }
-      // Trigger read-back so the per-Board panel reflects the new state next
-      // time the operator inspects this node.
-      for (const reg of regsToWrite) {
-        await readOne(nid, bulkChannel, reg);
-        await sleep(READ_GAP_MS);
-      }
+      // Trigger a retried read-back so the per-Board panel reflects the new
+      // state next time the operator inspects this node, even if a response
+      // or two got dropped on the first pass.
+      await readRegsWithRetry(nid, selectedCh, regsToWrite);
       results.push({
         nodeId: nid,
         ok: allOk,
         detail: allOk
-          ? `Wrote ${regsToWrite.length} regs · ${channelLabel(bulkChannel)}`
+          ? `Wrote ${regsToWrite.length} regs · ${channelLabel(selectedCh)}`
           : `Failed: ${failed.map(regLabel).join(", ")}`,
       });
       setBulkResults([...results]);
@@ -552,8 +637,8 @@ export default function TimingConfig() {
     const okCount = results.filter((r) => r.ok).length;
     toast.success(`Bulk write complete — ${okCount}/${boards.length} OK`);
   }, [
-    isConnected, bulkSelected, bulkRegs, bulkValues, bulkChannel,
-    activeNodes, writeOne, readOne,
+    isConnected, bulkSelected, bulkRegs, selectedNode, selectedCh,
+    activeNodes, writeOne, readRegsWithRetry, getReg, markOptimisticallySaved,
   ]);
 
   // ── CSV Import (UI-F-27) ───────────────────────────────────────────
@@ -580,7 +665,8 @@ export default function TimingConfig() {
     const regCol: Record<number, number> = {};
     for (const def of REG_DEFS) regCol[def.id] = colIdx(def.name);
 
-    // Use the FIRST data row to pre-populate bulk values; collect distinct NodeIDs
+    // Use the FIRST data row's values to populate the Single Board table;
+    // collect distinct NodeIDs from every row as the bulk target list.
     const boards = new Set<number>();
     let channel: number | null = null;
     const valsByReg: Record<number, string> = {};
@@ -599,37 +685,40 @@ export default function TimingConfig() {
     }
     if (boards.size === 0) return toast.error("No valid NodeIDs in CSV");
     setBulkSelected(new Set(boards));
-    if (channel !== null) setBulkChannel(channel);
-    setBulkValues((prev) => ({ ...prev, ...valsByReg }));
+    const importChannel = channel ?? selectedCh;
+    if (channel !== null) setSelectedCh(channel);
+    for (const def of REG_DEFS) {
+      if (valsByReg[def.id] !== undefined) updateRegLocal(selectedNode, importChannel, def.id, valsByReg[def.id]);
+    }
     setBulkRegs((prev) => {
       const next = { ...prev };
       for (const def of REG_DEFS) next[def.id] = regCol[def.id] >= 0;
       return next;
     });
     toast.success("CSV imported", {
-      description: `${boards.size} boards · ${channel !== null ? channelLabel(channel) : "channel ?"}`,
+      description: `${boards.size} boards · ${channelLabel(importChannel)}`,
     });
-  }, []);
+  }, [selectedNode, selectedCh, updateRegLocal]);
 
   // ── Render helpers ────────────────────────────────────────────────
   const statusBadge = (s: RegStatus, invalid: boolean) => {
     if (invalid) {
       return (
-        <Badge variant="outline" className="gap-1 border-red-500/40 text-red-400 bg-red-500/5">
+        <Badge variant="outline" className="gap-1 border-destructive/40 text-destructive bg-destructive/5">
           <AlertTriangle className="h-3 w-3" /> Invalid
         </Badge>
       );
     }
     if (s === "saved") {
       return (
-        <Badge variant="outline" className="gap-1 border-emerald-500/40 text-emerald-400 bg-emerald-500/5">
+        <Badge variant="outline" className="gap-1 border-success/40 text-success bg-success/5">
           <CheckCircle2 className="h-3 w-3" /> Saved
         </Badge>
       );
     }
     if (s === "modified") {
       return (
-        <Badge variant="outline" className="gap-1 border-amber-500/40 text-amber-400 bg-amber-500/5">
+        <Badge variant="outline" className="gap-1 border-amber-600/40 text-amber-600 bg-amber-500/5">
           <CircleDot className="h-3 w-3" /> Modified
         </Badge>
       );
@@ -641,290 +730,176 @@ export default function TimingConfig() {
     );
   };
 
-  const nodeBadge = (nid: number) => {
-    const online = onlineIds.has(nid);
-    const active = (activeNodes.get(nid)?.size ?? 0) > 0;
-    return (
-      <span className="inline-flex items-center gap-1 text-[10px] font-mono">
-        <span
-          className={`h-1.5 w-1.5 rounded-full ${
-            online ? "bg-emerald-400" : "bg-muted-foreground/40"
-          }`}
-        />
-        {nid}
-        {active && <span className="text-amber-400">●</span>}
-      </span>
-    );
-  };
-
   // ────────────────────────────────────────────────────────────────────
   // Render
   // ────────────────────────────────────────────────────────────────────
 
   return (
-    <div className="space-y-4 p-4 max-w-[1400px] mx-auto">
+    <div className="space-y-4">
       {/* Header */}
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-3">
-          <SlidersHorizontal className="h-6 w-6 text-primary" />
-          <div>
-            <h1 className="text-xl font-bold tracking-tight">Timing Configuration</h1>
-            <p className="text-xs text-muted-foreground">
-              SRS §6.5 / §7.4 — Reg 3–8 per board &amp; channel · units ×10 ms · range 0–600
-            </p>
-          </div>
-        </div>
+        <h1 className="text-2xl font-bold tracking-tight">Timing Configuration</h1>
         <Badge
           variant="outline"
-          className={
-            isConnected
-              ? "gap-1 border-emerald-500/40 text-emerald-400"
-              : "gap-1 border-red-500/40 text-red-400"
-          }
+          className={isConnected ? "gap-1 border-success/40 text-success" : "gap-1 border-destructive/40 text-destructive"}
         >
           {isConnected ? <Wifi className="h-3 w-3" /> : <WifiOff className="h-3 w-3" />}
           {isConnected ? endpointLabel || "CAN" : "Disconnected"}
         </Badge>
       </div>
 
-      {/* NodeID list */}
+      {/* Single Board Registers */}
       <Card>
-        <CardHeader className="pb-2">
-          <CardTitle className="text-sm flex items-center gap-2">
-            <Cpu className="h-4 w-4" /> Fleet · Discovered {discoveredIds.size} ·
-            Online {onlineIds.size}/{fleetIds.length}
-          </CardTitle>
-        </CardHeader>
-        <CardContent className="space-y-2">
-          <div className="flex flex-wrap gap-1">
-            {fleetIds.length === 0 ? (
-              <span className="text-xs text-muted-foreground">
-                Waiting for board traffic on 0x180+N or 0x280+N…
-              </span>
-            ) : (
-              fleetIds.map((nid) => (
-                <button
-                  key={nid}
-                  onClick={() => setSelectedNode(nid)}
-                  className={`px-2 py-1 rounded text-xs font-mono border transition-colors ${
-                    selectedNode === nid
-                      ? "border-primary bg-primary/10 text-primary"
-                      : "border-border hover:bg-accent/40"
-                  }`}
-                >
-                  {nodeBadge(nid)}
-                </button>
-              ))
-            )}
-          </div>
-          <div className="flex items-center gap-2">
-            <Label className="text-[10px] uppercase tracking-widest text-muted-foreground shrink-0">
-              Manual IDs
-            </Label>
-            <Input
-              value={fleetText}
-              onChange={(e) => setFleetText(e.target.value)}
-              placeholder="e.g. 1,2,5  (fallback when board hasn't transmitted yet)"
-              className="h-8 text-xs font-mono"
-            />
-          </div>
-        </CardContent>
-      </Card>
-
-      {/* Per-Board Editor */}
-      <Card>
-        <CardHeader className="pb-2">
-          <CardTitle className="text-sm">Per-Board Register Editor</CardTitle>
-        </CardHeader>
-        <CardContent className="space-y-3">
-          <div className="grid grid-cols-1 md:grid-cols-4 gap-3 items-end">
-            <div>
-              <Label className="text-[10px] uppercase tracking-widest text-muted-foreground">
-                NodeID
-              </Label>
-              <Select
-                value={String(selectedNode)}
-                onValueChange={(v) => setSelectedNode(Number(v))}
-              >
-                <SelectTrigger className="h-8 text-xs">
+        <CardHeader className="pb-3">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <CardTitle className="text-base">Single Board Registers</CardTitle>
+            <div className="flex flex-wrap items-center gap-2">
+              <Select value={String(selectedNode)} onValueChange={(v) => setSelectedNode(Number(v))}>
+                <SelectTrigger className="h-8 w-28 text-xs">
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
                   {fleetIds.length === 0 ? (
-                    <SelectItem value="1">1</SelectItem>
+                    <SelectItem value="1">#1</SelectItem>
                   ) : (
                     fleetIds.map((n) => (
-                      <SelectItem key={n} value={String(n)}>
-                        Node {n} {onlineIds.has(n) ? "●" : ""}
-                      </SelectItem>
+                      <SelectItem key={n} value={String(n)}>#{n} {onlineIds.has(n) ? "●" : ""}</SelectItem>
                     ))
                   )}
                 </SelectContent>
               </Select>
-            </div>
-            <div>
-              <Label className="text-[10px] uppercase tracking-widest text-muted-foreground">
-                Channel
-              </Label>
-              <Select
-                value={String(selectedCh)}
-                onValueChange={(v) => setSelectedCh(Number(v))}
-              >
-                <SelectTrigger className="h-8 text-xs">
+              <Select value={String(selectedCh)} onValueChange={(v) => setSelectedCh(Number(v))}>
+                <SelectTrigger className="h-8 w-24 text-xs">
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
                   {CHANNELS.map((c) => (
-                    <SelectItem key={c.id} value={String(c.id)}>
-                      {c.label} (ch{c.id})
-                    </SelectItem>
+                    <SelectItem key={c.id} value={String(c.id)}>{c.label}</SelectItem>
                   ))}
                 </SelectContent>
               </Select>
-            </div>
-            <div className="md:col-span-2 flex gap-2 justify-end">
-              <Button
-                onClick={onReadAll}
-                disabled={!isConnected}
-                variant="outline"
-                size="sm"
-                className="gap-1"
-              >
-                <RefreshCw className="h-3 w-3" /> Read All
-              </Button>
+              <Button onClick={onReadAll} disabled={!isConnected} variant="outline" size="sm">Read All</Button>
               <Button
                 onClick={onWriteAll}
                 disabled={!isConnected}
                 size="sm"
-                className="gap-1"
+                className="bg-slate-900 hover:bg-slate-800 text-white dark:bg-slate-100 dark:hover:bg-slate-200 dark:text-slate-900"
               >
-                <Save className="h-3 w-3" /> Write All to Board
+                Write
+              </Button>
+              <input ref={fileInputRef} type="file" accept=".csv,text/csv" onChange={onImportCsv} className="hidden" />
+              <Button onClick={onImportClick} variant="outline" size="sm">
+                <Upload className="mr-1 h-3 w-3" /> Import CSV
               </Button>
             </div>
           </div>
-
+        </CardHeader>
+        <CardContent>
           {(activeNodes.get(selectedNode)?.size ?? 0) > 0 && (
-            <div className="rounded border border-amber-500/40 bg-amber-500/5 px-3 py-2 text-[11px] text-amber-300 flex items-center gap-2">
+            <div className="rounded border border-amber-600/40 bg-amber-500/5 px-3 py-2 text-[11px] text-amber-700 flex items-center gap-2 mb-3">
               <AlertTriangle className="h-3 w-3" />
               Node {selectedNode} has an active sequence on channel(s){" "}
               {[...(activeNodes.get(selectedNode) ?? [])].map(channelLabel).join(", ")}.
               Board defers timing writes until idle (SRS C-06).
             </div>
           )}
-
-          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
-            {REG_DEFS.map((def) => {
-              const r = getReg(selectedNode, selectedCh, def.id);
-              return (
-                <div key={def.id} className="rounded border border-border bg-card p-3 space-y-2">
-                  <div className="flex items-center justify-between">
-                    <div>
-                      <div className="text-xs font-medium">{def.label}</div>
-                      <div className="text-[10px] font-mono text-muted-foreground">
-                        Reg {def.id} · {def.name}
+          <Table>
+            <TableHeader>
+              <TableRow>
+                <TableHead>Reg</TableHead>
+                <TableHead>Name</TableHead>
+                <TableHead>Value</TableHead>
+                <TableHead>ms</TableHead>
+                <TableHead>Status</TableHead>
+                <TableHead>Actions</TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {REG_DEFS.map((def) => {
+                const r = getReg(selectedNode, selectedCh, def.id);
+                return (
+                  <TableRow key={def.id}>
+                    <TableCell className="font-mono font-semibold">R{def.id}</TableCell>
+                    <TableCell className="font-mono">{def.name}</TableCell>
+                    <TableCell>
+                      <Input
+                        type="number"
+                        min={REG_MIN}
+                        max={REG_MAX}
+                        step={1}
+                        value={r.text}
+                        onChange={(e) => updateRegLocal(selectedNode, selectedCh, def.id, e.target.value)}
+                        className={`h-8 w-24 text-xs font-mono ${r.invalid ? "border-destructive focus-visible:ring-destructive" : ""}`}
+                        title={r.invalid ? `Value must be ${REG_MIN}–${REG_MAX}` : undefined}
+                      />
+                    </TableCell>
+                    <TableCell className="font-mono text-xs text-muted-foreground">{r.value * 10} ms</TableCell>
+                    <TableCell>{statusBadge(r.status, r.invalid)}</TableCell>
+                    <TableCell>
+                      <div className="flex gap-1">
+                        <Button
+                          onClick={() => onReadOne(def.id)}
+                          disabled={!isConnected}
+                          variant="outline"
+                          size="sm"
+                          className="h-7 px-2 text-[10px]"
+                          title={`Read just ${def.name} from the board`}
+                        >
+                          <Download className="h-3 w-3" />
+                        </Button>
+                        <Button
+                          onClick={() => onWriteOne(def.id)}
+                          disabled={!isConnected || r.invalid}
+                          variant="outline"
+                          size="sm"
+                          className="h-7 px-2 text-[10px]"
+                          title={`Write just ${def.name} to the board`}
+                        >
+                          <Send className="h-3 w-3" />
+                        </Button>
                       </div>
-                    </div>
-                    {statusBadge(r.status, r.invalid)}
-                  </div>
-                  <div className="flex items-center gap-2">
-                    <Input
-                      type="number"
-                      min={REG_MIN}
-                      max={REG_MAX}
-                      step={1}
-                      value={r.value}
-                      onChange={(e) =>
-                        updateRegLocal(selectedNode, selectedCh, def.id, e.target.value)
-                      }
-                      className={`h-8 text-xs font-mono ${
-                        r.invalid ? "border-red-500 focus-visible:ring-red-500" : ""
-                      }`}
-                      title={r.invalid ? `Value must be ${REG_MIN}–${REG_MAX}` : undefined}
-                    />
-                    <span className="text-[10px] font-mono text-muted-foreground whitespace-nowrap">
-                      = {r.value * 10} ms
-                    </span>
-                  </div>
-                </div>
-              );
-            })}
-          </div>
+                    </TableCell>
+                  </TableRow>
+                );
+              })}
+            </TableBody>
+          </Table>
         </CardContent>
       </Card>
 
       {/* Bulk Configuration */}
       <Card>
-        <CardHeader className="pb-2">
-          <CardTitle className="text-sm flex items-center justify-between gap-2">
-            <span>Bulk Configuration</span>
-            <input
-              ref={fileInputRef}
-              type="file"
-              accept=".csv,text/csv"
-              onChange={onImportCsv}
-              className="hidden"
-            />
-            <Button
-              onClick={onImportClick}
-              variant="outline"
-              size="sm"
-              className="gap-1"
-            >
-              <Upload className="h-3 w-3" /> Import CSV
-            </Button>
-          </CardTitle>
+        <CardHeader className="pb-3">
+          <CardTitle className="text-base">Bulk Configuration</CardTitle>
         </CardHeader>
         <CardContent className="space-y-3">
-          <div className="grid grid-cols-1 lg:grid-cols-3 gap-3">
+          <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
             {/* Board multi-select */}
             <div className="space-y-2">
               <div className="flex items-center justify-between">
-                <Label className="text-[10px] uppercase tracking-widest text-muted-foreground">
-                  Target Boards ({bulkSelected.size})
-                </Label>
+                <Label className="text-xs font-semibold">Boards ({bulkSelected.size})</Label>
                 <div className="flex gap-1">
-                  <Button onClick={bulkSelectAllOnline} size="sm" variant="ghost" className="h-6 text-[10px]">
-                    All Online
-                  </Button>
-                  <Button onClick={bulkClear} size="sm" variant="ghost" className="h-6 text-[10px]">
-                    Clear
-                  </Button>
+                  <Button onClick={bulkSelectAllOnline} size="sm" variant="ghost" className="h-6 text-[10px]">All Online</Button>
+                  <Button onClick={bulkClear} size="sm" variant="ghost" className="h-6 text-[10px]">Clear</Button>
                 </div>
               </div>
-              <ScrollArea className="h-40 rounded border border-border">
-                <div className="p-2 grid grid-cols-3 gap-1">
+              <ScrollArea className="h-52 rounded border border-border">
+                <div className="p-2 grid grid-cols-4 gap-1">
                   {fleetIds.length === 0 ? (
-                    <span className="col-span-3 text-xs text-muted-foreground p-2">
-                      No boards yet.
-                    </span>
+                    <span className="col-span-4 text-xs text-muted-foreground p-2">No boards yet.</span>
                   ) : (
                     fleetIds.map((nid) => {
                       const checked = bulkSelected.has(nid);
                       const online = onlineIds.has(nid);
-                      const active = (activeNodes.get(nid)?.size ?? 0) > 0;
                       return (
                         <label
                           key={nid}
-                          className={`flex items-center gap-1 px-2 py-1 rounded text-[11px] font-mono cursor-pointer border ${
-                            checked
-                              ? "border-primary bg-primary/10"
-                              : "border-transparent hover:bg-accent/30"
+                          className={`flex items-center gap-1.5 px-2 py-1 rounded text-xs font-mono cursor-pointer border ${
+                            checked ? "border-primary bg-primary/10" : "border-transparent hover:bg-accent/30"
                           }`}
                         >
-                          <Checkbox
-                            checked={checked}
-                            onCheckedChange={() => toggleBulkBoard(nid)}
-                            className="h-3 w-3"
-                          />
-                          <span className="flex items-center gap-1">
-                            <span
-                              className={`h-1.5 w-1.5 rounded-full ${
-                                online ? "bg-emerald-400" : "bg-muted-foreground/40"
-                              }`}
-                            />
-                            {nid}
-                            {active && <span className="text-amber-400">●</span>}
-                          </span>
+                          <Checkbox checked={checked} onCheckedChange={() => toggleBulkBoard(nid)} />
+                          <span className={online ? "text-success" : "text-muted-foreground"}>#{nid}</span>
                         </label>
                       );
                     })
@@ -933,126 +908,60 @@ export default function TimingConfig() {
               </ScrollArea>
             </div>
 
-            {/* Channel + Registers */}
-            <div className="space-y-2 lg:col-span-2">
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <Label className="text-[10px] uppercase tracking-widest text-muted-foreground">
-                    Channel
-                  </Label>
-                  <Select
-                    value={String(bulkChannel)}
-                    onValueChange={(v) => setBulkChannel(Number(v))}
-                  >
-                    <SelectTrigger className="h-8 text-xs">
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent>
-                      {CHANNELS.map((c) => (
-                        <SelectItem key={c.id} value={String(c.id)}>
-                          {c.label} (ch{c.id})
-                        </SelectItem>
-                      ))}
-                    </SelectContent>
-                  </Select>
-                </div>
-                <div className="flex items-end justify-end">
-                  <Button
-                    onClick={onBulkWrite}
-                    disabled={!isConnected || bulkRunning}
-                    size="sm"
-                    className="gap-1"
-                  >
-                    {bulkRunning ? (
-                      <Loader2 className="h-3 w-3 animate-spin" />
-                    ) : (
-                      <Save className="h-3 w-3" />
-                    )}
-                    Write Bulk
-                  </Button>
-                </div>
+            {/* Registers */}
+            <div className="space-y-2">
+              <Label className="text-xs font-semibold block">Registers</Label>
+              <div className="space-y-1.5">
+                {REG_DEFS.map((def) => (
+                  <label key={def.id} className="flex items-center gap-2 text-xs cursor-pointer">
+                    <Checkbox
+                      checked={!!bulkRegs[def.id]}
+                      onCheckedChange={(v) => setBulkRegs((p) => ({ ...p, [def.id]: !!v }))}
+                    />
+                    <span>R{def.id} — {def.name}</span>
+                  </label>
+                ))}
               </div>
+            </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
-                {REG_DEFS.map((def) => {
-                  const raw = bulkValues[def.id] ?? "";
-                  const n = Number(raw);
-                  const invalid =
-                    raw !== "" &&
-                    (!Number.isFinite(n) || !Number.isInteger(n) || n < REG_MIN || n > REG_MAX);
-                  return (
-                    <div key={def.id} className="rounded border border-border p-2 space-y-1">
-                      <label className="flex items-center gap-2 text-[11px]">
-                        <Checkbox
-                          checked={!!bulkRegs[def.id]}
-                          onCheckedChange={(v) =>
-                            setBulkRegs((p) => ({ ...p, [def.id]: !!v }))
-                          }
-                        />
-                        <span className="font-medium">{def.label}</span>
-                        <span className="font-mono text-muted-foreground">r{def.id}</span>
-                      </label>
-                      <div className="flex items-center gap-2">
-                        <Input
-                          type="number"
-                          min={REG_MIN}
-                          max={REG_MAX}
-                          step={1}
-                          value={raw}
-                          onChange={(e) =>
-                            setBulkValues((p) => ({ ...p, [def.id]: e.target.value }))
-                          }
-                          disabled={!bulkRegs[def.id]}
-                          placeholder="0–600"
-                          className={`h-7 text-xs font-mono ${
-                            invalid ? "border-red-500 focus-visible:ring-red-500" : ""
-                          }`}
-                          title={invalid ? `Value must be ${REG_MIN}–${REG_MAX}` : undefined}
-                        />
-                        <span className="text-[10px] font-mono text-muted-foreground whitespace-nowrap">
-                          {Number.isFinite(n) && !invalid && raw !== "" ? `${n * 10} ms` : ""}
-                        </span>
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
+            {/* Action */}
+            <div className="flex flex-col justify-end items-start lg:items-end gap-2">
+              <p className="text-[10px] text-muted-foreground lg:text-right">
+                Writes the values shown above (Node {selectedNode}, {channelLabel(selectedCh)}) to every checked board.
+              </p>
+              <Button
+                onClick={onBulkWrite}
+                disabled={!isConnected || bulkRunning}
+                className="bg-slate-900 hover:bg-slate-800 text-white dark:bg-slate-100 dark:hover:bg-slate-200 dark:text-slate-900"
+              >
+                {bulkRunning ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" /> : <Save className="mr-1.5 h-3.5 w-3.5" />}
+                Write Bulk
+              </Button>
             </div>
           </div>
 
           {/* Progress + results */}
           {(bulkRunning || bulkResults.length > 0) && (
-            <div className="space-y-2 pt-2 border-t border-border">
+            <div className="space-y-2 pt-3 border-t border-border">
               <div className="flex items-center justify-between text-xs">
+                <span className="text-muted-foreground">Progress · {bulkProgress.done}/{bulkProgress.total}</span>
                 <span className="text-muted-foreground">
-                  Progress · {bulkProgress.done}/{bulkProgress.total}
-                </span>
-                <span className="text-muted-foreground">
-                  {bulkResults.filter((r) => r.ok).length} OK ·{" "}
-                  {bulkResults.filter((r) => !r.ok).length} Failed
+                  {bulkResults.filter((r) => r.ok).length} OK · {bulkResults.filter((r) => !r.ok).length} Failed
                 </span>
               </div>
-              <Progress
-                value={bulkProgress.total === 0 ? 0 : (bulkProgress.done / bulkProgress.total) * 100}
-                className="h-2"
-              />
+              <Progress value={bulkProgress.total === 0 ? 0 : (bulkProgress.done / bulkProgress.total) * 100} className="h-2" />
               {bulkResults.length > 0 && (
                 <ScrollArea className="h-28 rounded border border-border">
                   <div className="p-2 space-y-1">
                     {bulkResults.map((r) => (
-                      <div
-                        key={r.nodeId}
-                        className="flex items-center gap-2 text-[11px] font-mono"
-                      >
+                      <div key={r.nodeId} className="flex items-center gap-2 text-[11px] font-mono">
                         {r.ok ? (
-                          <CheckCircle2 className="h-3 w-3 text-emerald-400" />
+                          <CheckCircle2 className="h-3 w-3 text-success" />
                         ) : (
-                          <Circle className="h-3 w-3 text-red-400 fill-red-400" />
+                          <Circle className="h-3 w-3 text-destructive fill-destructive" />
                         )}
-                        <span className="w-12">Node {r.nodeId}</span>
-                        <span className={r.ok ? "text-muted-foreground" : "text-red-300"}>
-                          {r.detail}
-                        </span>
+                        <span className="w-14">Node {r.nodeId}</span>
+                        <span className={r.ok ? "text-muted-foreground" : "text-destructive"}>{r.detail}</span>
                       </div>
                     ))}
                   </div>
@@ -1062,34 +971,6 @@ export default function TimingConfig() {
           )}
         </CardContent>
       </Card>
-
-      {/* Wire reference */}
-      <Card>
-        <CardHeader className="pb-2">
-          <CardTitle className="text-xs text-muted-foreground">
-            Wire reference (SRS §9.2 / §9.3)
-          </CardTitle>
-        </CardHeader>
-        <CardContent className="text-[11px] font-mono text-muted-foreground space-y-1">
-          <div>
-            WRITE  ID=0x200+N  data=[ch][reg][0x01][val_hi][val_lo][0][0][0]
-          </div>
-          <div>
-            READ   ID=0x200+N  data=[ch][reg][0x02][0][0][0][0][0]
-          </div>
-          <div>
-            RESP   ID=0x180+N  data=[ch][reg][0x03][val_hi][val_lo][0][0][0]
-          </div>
-          <div className="pt-1 text-muted-foreground/70">
-            Registers: 3 cutter_delay · 4 tailend_delay · 5 threading_on ·
-            6 suction_off · 7 yb_delay · 8 ack_delay (default 600) · units ×10 ms
-          </div>
-        </CardContent>
-      </Card>
-
-      <div className="text-[10px] text-muted-foreground text-right">
-        Inter-frame gap: {READ_GAP_MS} ms read · {WRITE_GAP_MS} ms write · UI-F-21/22
-      </div>
     </div>
   );
 }
