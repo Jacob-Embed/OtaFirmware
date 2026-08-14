@@ -61,7 +61,13 @@ export default function Connect() {
       const data = await res.json();
       if (data.devices) {
         setDevices(data.devices);
-        const okDevice = data.devices.find((d: DetectedDevice) => d.driver_ok);
+        // Only auto-select a device that actually belongs to the protocol
+        // currently chosen — otherwise picking "USB-CAN-FD Adapter" could
+        // silently auto-select a CANalyst-II entry just because it happened
+        // to come first in the list.
+        const matchesProtocol = (d: DetectedDevice) =>
+          protocol === "usb-can-fd" ? d.interface === "usbcanfd" : d.interface !== "usbcanfd";
+        const okDevice = data.devices.find((d: DetectedDevice) => d.driver_ok && matchesProtocol(d));
         if (okDevice && !selectedDevice) {
           setSelectedDevice(okDevice);
           setCanChannel(okDevice.channel ?? 0);
@@ -77,14 +83,31 @@ export default function Connect() {
   };
 
   useEffect(() => {
-    if (protocol === "usb-can") scanDevices();
-  }, [protocol]);
+    // Skip while there's an active (or intended-to-stay-active) connection —
+    // scanDevices() does a REAL hardware probe (opens and immediately closes
+    // the device, see zcanfd.probe()), and this effect re-fires on every
+    // remount (navigate away and back), not just a genuine protocol change.
+    // Probing while the live bridge has that same device open corrupts its
+    // session. Deliberately checks `activeEndpoint`, NOT the `connected`
+    // boolean above — `connected` derives from the exact live `status`
+    // string, which briefly reads something else entirely (e.g. "...
+    // reconnecting...") during TcpContext's own auto-reconnect after a
+    // transient WS drop. Guarding on that flickered the scan back on for
+    // exactly that reconnect window, re-triggering the same probe that
+    // caused the drop in the first place — a self-sustaining loop.
+    // activeEndpoint stays set through that whole reconnect cycle and only
+    // clears on a real, intentional disconnect, so it doesn't flicker.
+    if (activeEndpoint) return;
+    if (protocol === "usb-can" || protocol === "usb-can-fd") scanDevices();
+  }, [protocol, activeEndpoint]);
 
   const handleConnect = async () => {
     setLoading(true);
-    if (protocol === "usb-can") {
+    if (protocol === "usb-can" || protocol === "usb-can-fd") {
       if (selectedDevice?.interface === "canalystii") {
         connect("", "", protocol, undefined, baudRate, "canalystii", canChannel);
+      } else if (selectedDevice?.interface === "usbcanfd") {
+        connect("", "", protocol, undefined, baudRate, "usbcanfd", canChannel);
       } else if (selectedDevice?.interface === "serial") {
         connect("", "", protocol, selectedDevice.port, baudRate, "serial");
       }
@@ -99,8 +122,14 @@ export default function Connect() {
     toast.info("Connection terminated");
   };
 
-  const isUsbCan = protocol === "usb-can";
-  const hasDriverIssue = devices.some(d => !d.driver_ok);
+  const isUsbCanFd = protocol === "usb-can-fd";
+  const isUsbCan = protocol === "usb-can" || isUsbCanFd;
+  // The device list is shared plumbing (one /serial/detect call finds
+  // everything at once) but each protocol only ever shows ITS OWN hardware —
+  // picking "USB-CAN-FD Adapter" should never show a CANalyst-II row and
+  // vice versa, even though both come back in the same API response.
+  const visibleDevices = devices.filter(d => isUsbCanFd ? d.interface === "usbcanfd" : d.interface !== "usbcanfd");
+  const hasDriverIssue = visibleDevices.some(d => !d.driver_ok);
 
   return (
     <div className="space-y-4 max-w-2xl">
@@ -123,6 +152,7 @@ export default function Connect() {
               <SelectTrigger className="h-9"><SelectValue /></SelectTrigger>
               <SelectContent>
                 <SelectItem value="usb-can">USB-CAN Adapter</SelectItem>
+                <SelectItem value="usb-can-fd">USB-CAN-FD Adapter</SelectItem>
               </SelectContent>
             </Select>
           </div>
@@ -154,9 +184,9 @@ export default function Connect() {
                   </Button>
                 </div>
 
-                {devices.length > 0 ? (
+                {visibleDevices.length > 0 ? (
                   <div className="space-y-1.5">
-                    {devices.map((d, i) => {
+                    {visibleDevices.map((d, i) => {
                       // Compare by (interface, channel, port) instead of object
                       // reference — `devices` is replaced wholesale by every
                       // Refresh (setDevices(data.devices)), so a reference
@@ -188,7 +218,9 @@ export default function Connect() {
                   </div>
                 ) : (
                   <div className="p-3 rounded-lg border border-border/30 bg-muted/20 text-center">
-                    <p className="text-[10px] text-muted-foreground">No devices found. Connect USB-CAN-B and click Refresh.</p>
+                    <p className="text-[10px] text-muted-foreground">
+                      No devices found. Connect {isUsbCanFd ? "a USB-CAN-FD adapter" : "USB-CAN-B"} and click Refresh.
+                    </p>
                   </div>
                 )}
               </div>
@@ -219,7 +251,7 @@ export default function Connect() {
                         // row still highlighted above, so the two controls
                         // could visibly disagree about which channel was
                         // actually about to be used on Connect.
-                        const match = devices.find((d) => d.interface === selectedDevice?.interface && d.channel === ch);
+                        const match = visibleDevices.find((d) => d.interface === selectedDevice?.interface && d.channel === ch);
                         if (match) setSelectedDevice(match);
                       }}
                       disabled={connected}
@@ -267,7 +299,7 @@ export default function Connect() {
               </div>
               {connected && activeEndpoint && (
                 <span className="text-xs font-mono text-muted-foreground">
-                  {isUsbCan ? `USB-CAN CAN${canChannel+1} @ ${(baudRate/1000).toFixed(0)}k` : `${activeEndpoint.ip}:${activeEndpoint.port} (${protocol.toUpperCase()})`}
+                  {isUsbCan ? `${isUsbCanFd ? "USB-CAN-FD" : "USB-CAN"} CAN${canChannel+1} @ ${(baudRate/1000).toFixed(0)}k` : `${activeEndpoint.ip}:${activeEndpoint.port} (${protocol.toUpperCase()})`}
                 </span>
               )}
             </div>

@@ -4,11 +4,9 @@ import {
   CheckCircle2,
   Circle,
   CircleDot,
-  Download,
   HelpCircle,
   Loader2,
   Save,
-  Send,
   Upload,
   Wifi,
   WifiOff,
@@ -83,8 +81,8 @@ const REG_DEFS = [
 const REG_IDS = REG_DEFS.map((r) => r.id);
 const REG_MIN = 0;
 const REG_MAX = 600;          // SRS UI-F-23: ×10 ms units, range 0–600
-const READ_GAP_MS  = 5;       // UI-F-21
-const WRITE_GAP_MS = 2;       // UI-F-22
+const READ_GAP_MS  = 10;
+const WRITE_GAP_MS = 10;
 const VERIFY_TIMEOUT_MS = 600;
 const READ_RETRY_ATTEMPTS = 3;     // CAN reads have no ack — a single pass
 const READ_CONFIRM_WAIT_MS = 400;  // silently drops some responses often
@@ -221,7 +219,7 @@ export default function TimingConfig() {
     if (!fleetIds.includes(selectedNode)) setSelectedNode(fleetIds[0]);
   }, [fleetIds, selectedNode]);
 
-  // ── Bulk panel state ───────────────────────────────────────────────
+  // ── Global Write panel state ────────────────────────────────────────
   const [bulkSelected, setBulkSelected]   = useState<Set<number>>(new Set());
   const [bulkRegs,     setBulkRegs]       = useState<Record<number, boolean>>(
     () => Object.fromEntries(REG_IDS.map((r) => [r, true])),
@@ -229,6 +227,37 @@ export default function TimingConfig() {
   const [bulkRunning,  setBulkRunning]    = useState(false);
   const [bulkProgress, setBulkProgress]   = useState({ done: 0, total: 0 });
   const [bulkResults,  setBulkResults]    = useState<BulkResult[]>([]);
+
+  // Guards Single Read/Write (both the all-registers and per-register
+  // actions below) against overlapping runs. Each one already takes several
+  // seconds (retries with waits between them), and none of them previously
+  // checked whether a prior call was still in flight — clicking Single Read
+  // again before the first pass finished fired a second full round of
+  // READ_REQUEST frames on top of the first, with both sets of toasts and
+  // retries landing in whatever order they happened to resolve. That's what
+  // was showing up as "glitching." Tracks WHICH op is running, not just a
+  // plain boolean — a shared boolean made the Write button spin too while
+  // only Read was actually in flight, which read as "why is Write loading."
+  const [activeSingleOp, setActiveSingleOp] = useState<"readAll" | "writeAll" | "readOne" | "writeOne" | null>(null);
+  const singleOpBusy = activeSingleOp !== null;
+  // How many of the target registers have actually been sent so far, shown
+  // as a running "X/Y" counter below the table while a Single Read/Write is
+  // in progress — each register now has its own 10ms gap (see READ_GAP_MS/
+  // WRITE_GAP_MS), so a full 6-register pass is no longer instantaneous
+  // enough to skip visible progress.
+  const [singleOpProgress, setSingleOpProgress] = useState({ done: 0, total: 0 });
+
+  // Defaults to every online board pre-selected (all registers are already
+  // checked by default above) so Global Write is genuinely a one-click, all-
+  // boards operation out of the box — not something that needs manual setup
+  // first. Only runs once: after that, "Clear" means clear, and shouldn't
+  // silently refill the moment a board comes back online.
+  const hasAutoFilledBulkRef = useRef(false);
+  useEffect(() => {
+    if (hasAutoFilledBulkRef.current || onlineIds.size === 0) return;
+    hasAutoFilledBulkRef.current = true;
+    setBulkSelected(new Set(onlineIds));
+  }, [onlineIds]);
 
   // ── RX frame parser ────────────────────────────────────────────────
   //
@@ -457,8 +486,12 @@ export default function TimingConfig() {
   // pass drops responses often enough (no ack in this protocol) that Read
   // All used to need 2-3 manual clicks before every register came back.
   const readRegsWithRetry = useCallback(
-    async (nid: number, ch: number, regsToRead: number[]): Promise<{ confirmed: number[]; missing: number[] }> => {
+    async (
+      nid: number, ch: number, regsToRead: number[],
+      onProgress?: (done: number, total: number) => void,
+    ): Promise<{ confirmed: number[]; missing: number[] }> => {
       const pending = new Set(regsToRead);
+      onProgress?.(0, regsToRead.length);
       for (let attempt = 1; attempt <= READ_RETRY_ATTEMPTS && pending.size > 0; attempt++) {
         const startTs = Date.now();
         for (const reg of pending) {
@@ -470,6 +503,7 @@ export default function TimingConfig() {
           const ts = lastRegResponseTsRef.current.get(keyOf(nid, ch, reg));
           if (ts && ts >= startTs) pending.delete(reg);
         }
+        onProgress?.(regsToRead.length - pending.size, regsToRead.length);
       }
       return {
         confirmed: regsToRead.filter((r) => !pending.has(r)),
@@ -482,20 +516,31 @@ export default function TimingConfig() {
   // ── Per-Board actions (UI-F-21, UI-F-22) ────────────────────────────
   const onReadAll = useCallback(async () => {
     if (!isConnected) return toast.error("CAN not connected");
-    const { confirmed, missing } = await readRegsWithRetry(selectedNode, selectedCh, [...REG_IDS]);
-    if (missing.length > 0) {
-      toast.warning(`Read All — ${confirmed.length}/${REG_IDS.length} confirmed`, {
-        description: `No response for: ${missing.map(regLabel).join(", ")}`,
-      });
-    } else {
-      toast.success(`Read All — ${REG_IDS.length}/${REG_IDS.length} confirmed`, {
-        description: `Node ${selectedNode} · ${channelLabel(selectedCh)}`,
-      });
+    if (singleOpBusy) return;
+    setActiveSingleOp("readAll");
+    setSingleOpProgress({ done: 0, total: REG_IDS.length });
+    try {
+      const { confirmed, missing } = await readRegsWithRetry(
+        selectedNode, selectedCh, [...REG_IDS],
+        (done, total) => setSingleOpProgress({ done, total }),
+      );
+      if (missing.length > 0) {
+        toast.warning(`Single Read — ${confirmed.length}/${REG_IDS.length} confirmed`, {
+          description: `No response for: ${missing.map(regLabel).join(", ")}`,
+        });
+      } else {
+        toast.success(`Single Read — ${REG_IDS.length}/${REG_IDS.length} confirmed`, {
+          description: `Node ${selectedNode} · ${channelLabel(selectedCh)}`,
+        });
+      }
+    } finally {
+      setActiveSingleOp(null);
     }
-  }, [isConnected, readRegsWithRetry, selectedNode, selectedCh]);
+  }, [isConnected, singleOpBusy, readRegsWithRetry, selectedNode, selectedCh]);
 
   const onWriteAll = useCallback(async () => {
     if (!isConnected) return toast.error("CAN not connected");
+    if (singleOpBusy) return;
     // UI-F-23: never transmit out-of-range values.
     const invalidRegs = REG_IDS.filter((reg) => {
       const r = getReg(selectedNode, selectedCh, reg);
@@ -506,25 +551,36 @@ export default function TimingConfig() {
         description: `Out of range (${REG_MIN}–${REG_MAX}): ${invalidRegs.map(regLabel).join(", ")}`,
       });
     }
-    let sent = 0;
-    for (const reg of REG_IDS) {
-      const r = getReg(selectedNode, selectedCh, reg);
-      if (await writeOne(selectedNode, selectedCh, reg, r.value)) {
-        sent++;
-        markOptimisticallySaved(selectedNode, selectedCh, reg, r.value);
+    setActiveSingleOp("writeAll");
+    setSingleOpProgress({ done: 0, total: REG_IDS.length });
+    try {
+      let sent = 0;
+      for (let i = 0; i < REG_IDS.length; i++) {
+        const reg = REG_IDS[i];
+        const r = getReg(selectedNode, selectedCh, reg);
+        if (await writeOne(selectedNode, selectedCh, reg, r.value)) {
+          sent++;
+          markOptimisticallySaved(selectedNode, selectedCh, reg, r.value);
+        }
+        setSingleOpProgress({ done: i + 1, total: REG_IDS.length });
+        await sleep(WRITE_GAP_MS);
       }
-      await sleep(WRITE_GAP_MS);
+      // Verification reads (UI-F-22) — still run to correct the optimistic
+      // "Saved" above if the board's real value ever disagrees; retried the
+      // same way as Single Read so a dropped response doesn't leave a register
+      // stuck showing stale/blank state after a write that actually worked.
+      await sleep(VERIFY_TIMEOUT_MS);
+      const { missing } = await readRegsWithRetry(
+        selectedNode, selectedCh, [...REG_IDS],
+        (done, total) => setSingleOpProgress({ done, total }),
+      );
+      toast.success(`Single Write — ${sent}/${REG_IDS.length} sent${missing.length ? `, ${missing.length} unconfirmed` : ""}`, {
+        description: `Node ${selectedNode} · ${channelLabel(selectedCh)}`,
+      });
+    } finally {
+      setActiveSingleOp(null);
     }
-    // Verification reads (UI-F-22) — still run to correct the optimistic
-    // "Saved" above if the board's real value ever disagrees; retried the
-    // same way as Read All so a dropped response doesn't leave a register
-    // stuck showing stale/blank state after a write that actually worked.
-    await sleep(VERIFY_TIMEOUT_MS);
-    const { missing } = await readRegsWithRetry(selectedNode, selectedCh, [...REG_IDS]);
-    toast.success(`Write All — ${sent}/${REG_IDS.length} sent${missing.length ? `, ${missing.length} unconfirmed` : ""}`, {
-      description: `Node ${selectedNode} · ${channelLabel(selectedCh)}`,
-    });
-  }, [isConnected, getReg, writeOne, readRegsWithRetry, selectedNode, selectedCh, markOptimisticallySaved]);
+  }, [isConnected, singleOpBusy, getReg, writeOne, readRegsWithRetry, selectedNode, selectedCh, markOptimisticallySaved]);
 
   // ── Individual (single-register) read/write — the mass Read All/Write
   // All above always touch every register; these let the operator target
@@ -532,31 +588,49 @@ export default function TimingConfig() {
   // other five (and re-triggering their own verify-read round trips).
   const onReadOne = useCallback(async (reg: number) => {
     if (!isConnected) return toast.error("CAN not connected");
-    const { confirmed } = await readRegsWithRetry(selectedNode, selectedCh, [reg]);
-    if (confirmed.length > 0) {
-      toast.success(`Read ${regLabel(reg)} confirmed`, { description: `Node ${selectedNode} · ${channelLabel(selectedCh)}` });
-    } else {
-      toast.error(`Read ${regLabel(reg)} — no response after ${READ_RETRY_ATTEMPTS} attempts`);
+    if (singleOpBusy) return;
+    setActiveSingleOp("readOne");
+    setSingleOpProgress({ done: 0, total: 1 });
+    try {
+      const { confirmed } = await readRegsWithRetry(
+        selectedNode, selectedCh, [reg],
+        (done, total) => setSingleOpProgress({ done, total }),
+      );
+      if (confirmed.length > 0) {
+        toast.success(`Read ${regLabel(reg)} confirmed`, { description: `Node ${selectedNode} · ${channelLabel(selectedCh)}` });
+      } else {
+        toast.error(`Read ${regLabel(reg)} — no response after ${READ_RETRY_ATTEMPTS} attempts`);
+      }
+    } finally {
+      setActiveSingleOp(null);
     }
-  }, [isConnected, readRegsWithRetry, selectedNode, selectedCh]);
+  }, [isConnected, singleOpBusy, readRegsWithRetry, selectedNode, selectedCh]);
 
   const onWriteOne = useCallback(async (reg: number) => {
     if (!isConnected) return toast.error("CAN not connected");
+    if (singleOpBusy) return;
     const r = getReg(selectedNode, selectedCh, reg);
     if (r.invalid || r.value < REG_MIN || r.value > REG_MAX) {
       return toast.error("Cannot write — invalid register value", {
         description: `${regLabel(reg)} out of range (${REG_MIN}–${REG_MAX})`,
       });
     }
-    const ok = await writeOne(selectedNode, selectedCh, reg, r.value);
-    if (!ok) return toast.error(`Write ${regLabel(reg)} failed to send`);
-    markOptimisticallySaved(selectedNode, selectedCh, reg, r.value);
-    await sleep(VERIFY_TIMEOUT_MS);
-    const { confirmed } = await readRegsWithRetry(selectedNode, selectedCh, [reg]);
-    toast.success(`Wrote ${regLabel(reg)} = ${r.value}${confirmed.length ? "" : " (unconfirmed)"}`, {
-      description: `Node ${selectedNode} · ${channelLabel(selectedCh)}`,
-    });
-  }, [isConnected, getReg, writeOne, readRegsWithRetry, selectedNode, selectedCh, markOptimisticallySaved]);
+    setActiveSingleOp("writeOne");
+    setSingleOpProgress({ done: 0, total: 1 });
+    try {
+      const ok = await writeOne(selectedNode, selectedCh, reg, r.value);
+      setSingleOpProgress({ done: 1, total: 1 });
+      if (!ok) { toast.error(`Write ${regLabel(reg)} failed to send`); return; }
+      markOptimisticallySaved(selectedNode, selectedCh, reg, r.value);
+      await sleep(VERIFY_TIMEOUT_MS);
+      const { confirmed } = await readRegsWithRetry(selectedNode, selectedCh, [reg]);
+      toast.success(`Wrote ${regLabel(reg)} = ${r.value}${confirmed.length ? "" : " (unconfirmed)"}`, {
+        description: `Node ${selectedNode} · ${channelLabel(selectedCh)}`,
+      });
+    } finally {
+      setActiveSingleOp(null);
+    }
+  }, [isConnected, singleOpBusy, getReg, writeOne, readRegsWithRetry, selectedNode, selectedCh, markOptimisticallySaved]);
 
   // ── Bulk actions (UI-F-25, UI-F-26) ────────────────────────────────
   // Replicates the currently-displayed Single Board Register VALUES (for
@@ -635,7 +709,7 @@ export default function TimingConfig() {
     }
     setBulkRunning(false);
     const okCount = results.filter((r) => r.ok).length;
-    toast.success(`Bulk write complete — ${okCount}/${boards.length} OK`);
+    toast.success(`Global Write complete — ${okCount}/${boards.length} OK`);
   }, [
     isConnected, bulkSelected, bulkRegs, selectedNode, selectedCh,
     activeNodes, writeOne, readRegsWithRetry, getReg, markOptimisticallySaved,
@@ -778,14 +852,23 @@ export default function TimingConfig() {
                   ))}
                 </SelectContent>
               </Select>
-              <Button onClick={onReadAll} disabled={!isConnected} variant="outline" size="sm">Read All</Button>
+              <Button
+                onClick={onReadAll}
+                disabled={!isConnected || singleOpBusy}
+                variant="outline"
+                size="sm"
+                title="Reads all 6 registers for this board in one operation — all requests fire immediately, then confirmed together in a single pass."
+              >
+                {activeSingleOp === "readAll" ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : "Read"}
+              </Button>
               <Button
                 onClick={onWriteAll}
-                disabled={!isConnected}
+                disabled={!isConnected || singleOpBusy}
                 size="sm"
                 className="bg-slate-900 hover:bg-slate-800 text-white dark:bg-slate-100 dark:hover:bg-slate-200 dark:text-slate-900"
+                title="Writes all 6 registers for this board in one operation — all writes fire immediately, then verified together in a single pass."
               >
-                Write
+                {activeSingleOp === "writeAll" ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : "Write"}
               </Button>
               <input ref={fileInputRef} type="file" accept=".csv,text/csv" onChange={onImportCsv} className="hidden" />
               <Button onClick={onImportClick} variant="outline" size="sm">
@@ -839,23 +922,23 @@ export default function TimingConfig() {
                       <div className="flex gap-1">
                         <Button
                           onClick={() => onReadOne(def.id)}
-                          disabled={!isConnected}
+                          disabled={!isConnected || singleOpBusy}
                           variant="outline"
                           size="sm"
                           className="h-7 px-2 text-[10px]"
                           title={`Read just ${def.name} from the board`}
                         >
-                          <Download className="h-3 w-3" />
+                          Read
                         </Button>
                         <Button
                           onClick={() => onWriteOne(def.id)}
-                          disabled={!isConnected || r.invalid}
+                          disabled={!isConnected || r.invalid || singleOpBusy}
                           variant="outline"
                           size="sm"
                           className="h-7 px-2 text-[10px]"
                           title={`Write just ${def.name} to the board`}
                         >
-                          <Send className="h-3 w-3" />
+                          Write
                         </Button>
                       </div>
                     </TableCell>
@@ -864,13 +947,29 @@ export default function TimingConfig() {
               })}
             </TableBody>
           </Table>
+          {singleOpBusy && (
+            <div className="flex items-center gap-2 pt-3 mt-3 border-t border-border text-xs text-muted-foreground">
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              <span>
+                {activeSingleOp === "readAll" && "Reading"}
+                {activeSingleOp === "writeAll" && "Writing"}
+                {activeSingleOp === "readOne" && "Reading"}
+                {activeSingleOp === "writeOne" && "Writing"}
+                {" "}{singleOpProgress.done}/{singleOpProgress.total} registers…
+              </span>
+              <Progress
+                value={singleOpProgress.total === 0 ? 0 : (singleOpProgress.done / singleOpProgress.total) * 100}
+                className="h-1.5 flex-1 max-w-[160px]"
+              />
+            </div>
+          )}
         </CardContent>
       </Card>
 
-      {/* Bulk Configuration */}
+      {/* Global Write */}
       <Card>
         <CardHeader className="pb-3">
-          <CardTitle className="text-base">Bulk Configuration</CardTitle>
+          <CardTitle className="text-base">Global Write</CardTitle>
         </CardHeader>
         <CardContent className="space-y-3">
           <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
@@ -927,7 +1026,8 @@ export default function TimingConfig() {
             {/* Action */}
             <div className="flex flex-col justify-end items-start lg:items-end gap-2">
               <p className="text-[10px] text-muted-foreground lg:text-right">
-                Writes the values shown above (Node {selectedNode}, {channelLabel(selectedCh)}) to every checked board.
+                Writes the values shown above (Node {selectedNode}, {channelLabel(selectedCh)}) to every checked board
+                — defaults to all online boards and all registers, ready in one click.
               </p>
               <Button
                 onClick={onBulkWrite}
@@ -935,7 +1035,7 @@ export default function TimingConfig() {
                 className="bg-slate-900 hover:bg-slate-800 text-white dark:bg-slate-100 dark:hover:bg-slate-200 dark:text-slate-900"
               >
                 {bulkRunning ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" /> : <Save className="mr-1.5 h-3.5 w-3.5" />}
-                Write Bulk
+                Global Write
               </Button>
             </div>
           </div>

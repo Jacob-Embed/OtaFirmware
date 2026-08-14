@@ -7,6 +7,7 @@ its token — see /auth/logout in main.py.
 from __future__ import annotations
 
 import logging
+import sys
 import time
 from typing import Any, Dict, Optional
 
@@ -22,9 +23,35 @@ log = logging.getLogger("ota.auth")
 _SETTINGS = get_settings()
 _JWT_ALGO = "HS256"
 
+
+def _fatal_insecure_secret(message: str) -> None:
+    log.error(message)
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            ctypes.windll.user32.MessageBoxW(0, message, "Embed I/O Monitoring — Insecure configuration", 0x10)
+        except Exception:
+            pass
+    raise SystemExit(1)
+
+
 if _SETTINGS.jwt_secret == "dev-insecure-secret-change-me":
-    log.warning("HERMES_JWT_SECRET not set — using an insecure dev default. Fine on "
-                "localhost, do not use this in production.")
+    if getattr(sys, "frozen", False):
+        # A packaged build with the known default secret means anyone who has
+        # ever read this source file (or decompiled the exe) can forge a
+        # valid login token for any account, including engineer, without ever
+        # knowing a password — refuse to start rather than run that way.
+        _fatal_insecure_secret(
+            "HERMES_JWT_SECRET is not set in .env.\n\n"
+            "Running with the default secret lets anyone who has seen this "
+            "app's source forge a valid login token for any account. Add a "
+            "random secret to .env as HERMES_JWT_SECRET (generate one with: "
+            "python -c \"import secrets; print(secrets.token_urlsafe(48))\"), "
+            "then restart."
+        )
+    else:
+        log.warning("HERMES_JWT_SECRET not set — using an insecure dev default. Fine on "
+                    "localhost, do not use this in production.")
 
 
 def hash_password(password: str) -> str:

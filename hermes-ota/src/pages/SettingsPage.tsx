@@ -5,6 +5,7 @@ import { Label } from "@/components/ui/label";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
 import { toast } from "sonner";
+import { getLogsIntervalMs, setLogsIntervalMs, MIN_LOGS_INTERVAL_MS } from "@/lib/appSettings";
 
 export default function SettingsPage() {
   const [defaultIp, setDefaultIp] = useState("192.168.1.100");
@@ -14,13 +15,17 @@ export default function SettingsPage() {
   const [autoReconnect, setAutoReconnect] = useState(true);
   const [realTimeUpdates, setRealTimeUpdates] = useState(true);
   const [dark, setDark] = useState(() => document.documentElement.classList.contains("dark"));
+  const [logsIntervalSec, setLogsIntervalSec] = useState(() => getLogsIntervalMs() / 1000);
 
   const toggleTheme = (val: boolean) => {
     setDark(val);
     document.documentElement.classList.toggle("dark", val);
   };
 
-  const save = () => toast.success("Settings saved");
+  const save = () => {
+    setLogsIntervalMs(logsIntervalSec * 1000);
+    toast.success("Settings saved");
+  };
 
   return (
     <div className="space-y-6 max-w-2xl">
@@ -49,6 +54,27 @@ export default function SettingsPage() {
             <Label>Timeout (seconds)</Label>
             <Input value={timeout} onChange={(e) => setTimeout_(e.target.value)} type="number" />
           </div>
+        </CardContent>
+      </Card>
+
+      <Card className="glass-card">
+        <CardHeader>
+          <CardTitle className="text-base">Logs</CardTitle>
+          <CardDescription>How often board data gets recorded to the log</CardDescription>
+        </CardHeader>
+        <CardContent className="space-y-2">
+          <Label>Logs Interval (seconds)</Label>
+          <Input
+            type="number"
+            min={MIN_LOGS_INTERVAL_MS / 1000}
+            value={logsIntervalSec}
+            onChange={(e) => setLogsIntervalSec(Math.max(MIN_LOGS_INTERVAL_MS / 1000, Number(e.target.value) || 0))}
+            className="max-w-[160px]"
+          />
+          <p className="text-xs text-muted-foreground">
+            Input/output changes are coalesced to at most one log entry per signal every this many seconds
+            (default 30s), instead of logging every single change as it arrives.
+          </p>
         </CardContent>
       </Card>
 

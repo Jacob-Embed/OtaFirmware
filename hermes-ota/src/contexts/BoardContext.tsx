@@ -2,6 +2,7 @@ import { createContext, useContext, useState, useEffect, useMemo, useRef, useCal
 import { useTcpStream } from "@/hooks/useTcpStream";
 import { useHermes } from "@/contexts/HermesContext";
 import { API_BASE } from "@/lib/backend";
+import { getLogsIntervalMs } from "@/lib/appSettings";
 
 // ── Types ────────────────────────────────────────────────────────────────
 
@@ -138,8 +139,20 @@ const CAN_RX_BASE   = 0x180;     // SRS 0x180+N — board → host seq events/re
 const CAN_RX_MAX    = 0x1E4;     // 0x180+100
 const INPUT_RX_BASE = 0x280;     // SRS 0x280+N — board → host input-status heartbeat (DI bits)
 const INPUT_RX_MAX  = 0x2E4;     // 0x280+100
-const ONLINE_WINDOW_MS = 800;    // SRS UI-F-09 online/offline threshold
+// SRS UI-F-09 specifies 800ms; loosened to 3s deliberately — the USB-CAN-FD
+// adapter has occasional 1-2s silent gaps that self-recover on their own
+// (see ota/main.py's idle-reopen), and 800ms was flagging every one of those
+// as a real "board offline" event. 3s still catches a genuinely dead board
+// quickly, just without alarming on a recovery blip. Revert to 800 if this
+// needs to match the spec value exactly.
+const ONLINE_WINDOW_MS = 3000;
 const STALE_PRUNE_MS = 10_000;   // drop a Node-derived board entirely after this long silent — clears one-off phantoms
+// Was 500 — with the 30s log-interval throttling already cutting down entry
+// volume a lot, older entries were still getting silently evicted (FIFO)
+// well before a normal work session ended, reading as "logs disappearing."
+// 5000 gives realistic day-long headroom; still bounded so localStorage
+// (which has its own ~5-10MB origin quota) doesn't fail to save.
+const MAX_LOGS = 5000;
 
 // Real per-NodeID board identity, matching SequenceControl.tsx's discovery
 // scheme, instead of one synthetic board per USB/TCP connection.
@@ -187,8 +200,14 @@ export function BoardProvider({ children }: { children: ReactNode }) {
   const configsRef = useRef(configs); configsRef.current = configs;
   const selectedBoardIdRef = useRef(selectedBoardId); selectedBoardIdRef.current = selectedBoardId;
   const connected = !!activeEndpoint && (status.includes("Streaming") || status.includes("BRIDGE_CONNECTED") || status.includes("ACTIVE"));
+  // Exact moment (ms epoch, computed from the board's OWN last_heartbeat —
+  // not wall-clock "now" when some poll tick happens to notice it) that each
+  // board actually crossed the offline threshold. The alarm effect below
+  // reads this so an alarm's `since` reflects when the data really went
+  // stale, not whenever React got around to re-rendering.
+  const offlineSinceRef = useRef<Record<string, number>>({});
 
-  useEffect(() => { saveJSON("boards.logs", logs.slice(-500)); }, [logs]);
+  useEffect(() => { saveJSON("boards.logs", logs.slice(-MAX_LOGS)); }, [logs]);
   useEffect(() => { saveJSON("boards.configs", configs); }, [configs]);
   // Outputs are fleet-wide/shared (see toggleOutput/writeOutputs) — persist
   // the last-commanded state so a page reload, sleep, or PC restart shows
@@ -312,8 +331,43 @@ export function BoardProvider({ children }: { children: ReactNode }) {
     const names = (type === "output" || type === "timer") ? cfg.outputNames : cfg.inputNames;
     const hw = (type === "output" || type === "timer") ? HW_OUT[index] : HW_IN[index];
     const label = customLabel || names[index] || hw || `${(type === "input" || type === "rule") ? "DI" : "DO"}${index+1}`;
-    setLogs(prev => [...prev, { id: logCounter++, boardId, type, index, value, label, timestamp: new Date().toISOString() }].slice(-500));
+    setLogs(prev => [...prev, { id: logCounter++, boardId, type, index, value, label, timestamp: new Date().toISOString() }].slice(-MAX_LOGS));
   }, []);
+
+  // Raw per-bit input/output changes happen far more often than is useful to
+  // read (potentially once per incoming CAN frame that touches that bit) —
+  // buffered and flushed as one batch every the configured interval (default
+  // 30s, see Settings), not logged immediately as each change arrives. Uses
+  // the LATEST value per (board, type, index) at flush time, so a signal
+  // that changes several times inside the window still ends up logged
+  // correctly — nothing is silently lost, only delayed and de-duplicated
+  // down to one row per signal per interval tick.
+  const pendingLogRef = useRef<Record<string, { boardId: string; type: BoardLogEntry["type"]; index: number; value: boolean }>>({});
+  // Seeded to "now" at mount, NOT 0 — a 0 sentinel would make the very first
+  // 1s tick below see `now - 0` as a huge elapsed duration and flush
+  // immediately, defeating the whole point of waiting out the interval
+  // before the first entries ever appear.
+  const lastGlobalFlushRef = useRef(Date.now());
+
+  const logThrottled = useCallback((boardId: string, type: BoardLogEntry["type"], index: number, value: boolean) => {
+    const key = `${boardId}/${type}/${index}`;
+    pendingLogRef.current[key] = { boardId, type, index, value };
+  }, []);
+
+  useEffect(() => {
+    const id = setInterval(() => {
+      const now = Date.now();
+      const interval = getLogsIntervalMs();
+      if (now - lastGlobalFlushRef.current < interval) return;
+      lastGlobalFlushRef.current = now;
+      const pending = pendingLogRef.current;
+      pendingLogRef.current = {};
+      for (const entry of Object.values(pending)) {
+        addLog(entry.boardId, entry.type, entry.index, entry.value);
+      }
+    }, 1000);
+    return () => clearInterval(id);
+  }, [addLog]);
 
   // Fetch boards from backend API
   useEffect(() => {
@@ -446,6 +500,7 @@ export function BoardProvider({ children }: { children: ReactNode }) {
       for (const [node, ts] of seenNodes) {
         const id = nodeBoardId(node);
         const newInputs = inputsByNode.get(node);
+        delete offlineSinceRef.current[id]; // back online — clear any stale offline-crossing timestamp
         const idx = next.findIndex(b => b.id === id);
         if (idx === -1) {
           // Outputs are a single shared fleet-wide relay state (SRS 0x100 is a
@@ -505,6 +560,10 @@ export function BoardProvider({ children }: { children: ReactNode }) {
             changed = true;
             setRunningTimers(rt => { const n = { ...rt }; delete n[b.id]; return n; });
             addLog(b.id, "output", 0, false, "Node offline");
+            // The threshold was actually crossed at last_heartbeat + window —
+            // record that exact instant, not "now" (this tick can land up to
+            // one poll interval after the real crossing).
+            offlineSinceRef.current[b.id] = b.last_heartbeat * 1000 + ONLINE_WINDOW_MS;
             // Outputs are physically latched on the board — they don't reset
             // just because we stopped hearing its heartbeat. Only inputs
             // (live readings) become unknown/LOW when offline.
@@ -515,36 +574,9 @@ export function BoardProvider({ children }: { children: ReactNode }) {
         }
         return changed ? next : prev;
       });
-    }, 250);
+    }, 100);
     return () => clearInterval(id);
   }, [activeEndpoint, addLog]);
-
-  // TEMPORARY demo board — see DEMO_BOARD_ID comment above.
-  useEffect(() => {
-    const hasReal = boards.some(b => b.id !== DEMO_BOARD_ID);
-    if (hasReal) {
-      if (boards.some(b => b.id === DEMO_BOARD_ID)) {
-        setBoards(prev => prev.filter(b => b.id !== DEMO_BOARD_ID));
-        setSelectedBoardId(prev => (prev === DEMO_BOARD_ID ? null : prev));
-      }
-      return;
-    }
-    if (boards.length === 0) {
-      setBoards([{
-        id: DEMO_BOARD_ID,
-        outputs: Array(15).fill(false),
-        inputs: [false, false, false, false],
-        status: "online",
-        ip: "Demo", port: 0,
-        last_heartbeat: Date.now() / 1000,
-      }]);
-      setConfigs(prev => prev[DEMO_BOARD_ID] ? prev : {
-        ...prev,
-        [DEMO_BOARD_ID]: { boardName: "", outputNames: [...HW_OUT], inputNames: [...HW_IN], timerPresets: [], inputRules: [] },
-      });
-      setSelectedBoardId(prev => prev ?? DEMO_BOARD_ID);
-    }
-  }, [boards]);
 
   // Track changes + evaluate input rules (only on actual value changes)
   useEffect(() => {
@@ -563,10 +595,10 @@ export function BoardProvider({ children }: { children: ReactNode }) {
 
       if (!inputsChanged && !outputsChanged) continue;
 
-      if (inputsChanged) board.inputs.forEach((v, i) => { if (v !== old.inputs[i]) addLog(board.id, "input", i, v); });
+      if (inputsChanged) board.inputs.forEach((v, i) => { if (v !== old.inputs[i]) logThrottled(board.id, "input", i, v); });
       if (outputsChanged && !outputsLoggedThisPass) {
         outputsLoggedThisPass = true;
-        board.outputs.forEach((v, i) => { if (v !== old.outputs[i]) addLog(board.id, "output", i, v); });
+        board.outputs.forEach((v, i) => { if (v !== old.outputs[i]) logThrottled(board.id, "output", i, v); });
       }
 
       if (!inputsChanged) continue; // rules only fire on input changes
@@ -715,7 +747,7 @@ export function BoardProvider({ children }: { children: ReactNode }) {
       }
     }
     prevBoardsRef.current = boards;
-  }, [boards, addLog]);
+  }, [boards, addLog, logThrottled]);
 
   // ── Timer countdown — every second, with auto-mode cycling ──
   useEffect(() => {
@@ -1007,7 +1039,16 @@ export function BoardProvider({ children }: { children: ReactNode }) {
     setAlarmSince(prev => {
       let changed = false;
       const next = { ...prev };
-      for (const id of ids) if (!(id in next)) { next[id] = Date.now(); changed = true; }
+      for (const id of ids) {
+        if (id in next) continue;
+        // For "offline:<boardId>" alarms, use the exact instant computed from
+        // the board's own last_heartbeat (see offlineSinceRef above) so the
+        // alarm is timestamped to when the data actually went stale, not to
+        // whatever moment this effect happened to run.
+        const boardId = id.startsWith("offline:") ? id.slice("offline:".length) : null;
+        next[id] = (boardId && offlineSinceRef.current[boardId]) || Date.now();
+        changed = true;
+      }
       for (const id of Object.keys(next)) if (!ids.has(id)) { delete next[id]; changed = true; }
       return changed ? next : prev;
     });

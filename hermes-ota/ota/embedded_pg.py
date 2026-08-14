@@ -20,6 +20,14 @@ PG_PORT = 5433  # dedicated port, distinct from the standard 5432 so this
 PG_SUPERUSER = "postgres"
 PG_DBNAME = "embed_io_monitoring"
 
+# Without this, every initdb/pg_ctl/psql subprocess pops up its own visible
+# console window — harmless on a console=True build (it's just another
+# window next to the one already there), but glaringly out of place now that
+# the packaged exe itself runs windowed (no console of its own): Windows
+# creates a brand-new console for a console-subsystem child process whenever
+# its parent doesn't have one to attach it to.
+_NO_WINDOW_KWARGS = {"creationflags": subprocess.CREATE_NO_WINDOW} if sys.platform == "win32" else {}
+
 
 def _app_root() -> Path:
     if getattr(sys, "frozen", False):
@@ -80,7 +88,7 @@ def ensure_embedded_postgres(pg_bin: Path) -> str:
         data_dir.parent.mkdir(parents=True, exist_ok=True)
         subprocess.run(
             [str(initdb), "-D", str(data_dir), "-U", PG_SUPERUSER, "-A", "trust", "--locale=C", "-E", "UTF8"],
-            check=True, capture_output=True, text=True,
+            check=True, capture_output=True, text=True, **_NO_WINDOW_KWARGS,
         )
         # Loopback-only + trust auth: this instance is never reachable off
         # 127.0.0.1 (listen_addresses below), so a password buys nothing
@@ -97,7 +105,7 @@ def ensure_embedded_postgres(pg_bin: Path) -> str:
     # is lost by sending its own stdout/stderr to DEVNULL instead of a pipe.
     subprocess.run(
         [str(pg_ctl), "-D", str(data_dir), "-l", str(log_file), "-w", "-t", "30", "start"],
-        check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **_NO_WINDOW_KWARGS,
     )
 
     # Create the target database itself on first run (initdb only creates
@@ -105,18 +113,18 @@ def ensure_embedded_postgres(pg_bin: Path) -> str:
     subprocess.run(
         [str(psql), "-h", "127.0.0.1", "-p", str(PG_PORT), "-U", PG_SUPERUSER, "-d", "postgres",
          "-tc", f"SELECT 1 FROM pg_database WHERE datname = '{PG_DBNAME}'"],
-        capture_output=True, text=True,
+        capture_output=True, text=True, **_NO_WINDOW_KWARGS,
     )
     check = subprocess.run(
         [str(psql), "-h", "127.0.0.1", "-p", str(PG_PORT), "-U", PG_SUPERUSER, "-d", "postgres",
          "-tAc", f"SELECT 1 FROM pg_database WHERE datname = '{PG_DBNAME}'"],
-        capture_output=True, text=True,
+        capture_output=True, text=True, **_NO_WINDOW_KWARGS,
     )
     if check.stdout.strip() != "1":
         subprocess.run(
             [str(psql), "-h", "127.0.0.1", "-p", str(PG_PORT), "-U", PG_SUPERUSER, "-d", "postgres",
              "-c", f"CREATE DATABASE {PG_DBNAME}"],
-            check=True, capture_output=True, text=True,
+            check=True, capture_output=True, text=True, **_NO_WINDOW_KWARGS,
         )
 
     return url
@@ -129,6 +137,6 @@ def stop_embedded_postgres(pg_bin: Path) -> None:
     if data_dir.exists():
         try:
             subprocess.run([str(pg_ctl), "-D", str(data_dir), "-m", "fast", "stop"],
-                            capture_output=True, timeout=15)
+                            capture_output=True, timeout=15, **_NO_WINDOW_KWARGS)
         except Exception:
             pass

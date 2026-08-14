@@ -1,7 +1,7 @@
 # -*- mode: python ; coding: utf-8 -*-
 from PyInstaller.utils.hooks import collect_all
 
-datas = [('dist', 'dist')]
+datas = [('dist', 'dist'), ('ota/vendor/ControlCANFD.dll', 'ota/vendor')]
 binaries = []
 hiddenimports = ['can.interfaces.canalystii', 'psycopg_binary', 'bcrypt', 'jwt', 'ota.main', 'ota.db', 'ota.init_db', 'ota.auth', 'ota.broker', 'ota.image', 'ota.tcp_push', 'ota.serial_link', 'ota.usb_can', 'ota.embedded_pg', 'ota.proto.hermes_pb2']
 tmp_ret = collect_all('amqtt')
@@ -62,7 +62,7 @@ exe = EXE(
     upx=True,
     upx_exclude=[],
     runtime_tmpdir=None,
-    console=True,
+    console=False,
     disable_windowed_traceback=False,
     argv_emulation=False,
     target_arch=None,

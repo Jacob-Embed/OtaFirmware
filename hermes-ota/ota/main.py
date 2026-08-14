@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import sys
 import time
 import uuid
@@ -31,6 +32,7 @@ from pydantic import BaseModel
 
 from . import db
 from .auth import create_access_token, get_current_user, get_current_user_ws, hash_password, verify_password
+from . import otp as otp_module
 from .broker import BrokerManager
 from .config import get_settings
 from .image import (
@@ -67,6 +69,52 @@ logging.basicConfig(
     format="%(asctime)s %(levelname)-5s %(name)s | %(message)s",
 )
 log = logging.getLogger("ota.main")
+
+
+# ── Shutdown ─────────────────────────────────────────────────────────────
+# The packaged exe has no window-close hook: the browser window (Chrome/Edge
+# --app mode, or a plain tab) is a separate OS process from this one, so
+# closing it leaves this server running forever with nothing to notice.
+# The UI (HermesContext) pings /app/heartbeat every 3s while open and fires
+# /app/close (via navigator.sendBeacon) on beforeunload/pagehide; if neither
+# arrives for a while (window/process killed outright) the watchdog below
+# catches it anyway. Either path calls os._exit() directly — a hard stop
+# guarantees the process actually leaves Task Manager, which a "graceful"
+# uvicorn shutdown can't promise with long-lived /ws/bus and /ws/events
+# connections potentially still open.
+_last_heartbeat_ts: Optional[float] = None
+# Generous on purpose: browsers throttle setInterval in a backgrounded tab
+# (the user switching to another window/app, not closing this one), which can
+# easily delay a 3s heartbeat well past 10s with no real intent to close —
+# that was killing the whole app (Postgres included) out from under an
+# active CAN session just from an alt-tab. 30s comfortably survives normal
+# background throttling while still cleaning up an actually-abandoned window
+# reasonably quickly.
+_HEARTBEAT_TIMEOUT_S = 30.0
+_shutdown_callback = None  # set by ota.launcher before uvicorn starts — stops the bundled Postgres child process, which os._exit() would otherwise orphan
+
+
+def set_shutdown_callback(cb) -> None:
+    global _shutdown_callback
+    _shutdown_callback = cb
+
+
+def _request_shutdown(reason: str) -> None:
+    log.info("Shutting down (%s).", reason)
+    if _shutdown_callback is not None:
+        try:
+            _shutdown_callback()
+        except Exception:
+            log.exception("shutdown callback failed")
+    os._exit(0)
+
+
+async def _heartbeat_watchdog() -> None:
+    while True:
+        await asyncio.sleep(2.0)
+        if _last_heartbeat_ts is not None and time.time() - _last_heartbeat_ts > _HEARTBEAT_TIMEOUT_S:
+            _request_shutdown("no UI heartbeat")
+            return
 
 
 # ── App state ────────────────────────────────────────────────────────────
@@ -128,9 +176,15 @@ class FirmwareInfo(BaseModel):
     url: str
 
 
+class SendSignupOtpReq(BaseModel):
+    email: str
+
+
 class SignupReq(BaseModel):
     username: str
+    email: str
     password: str
+    otp: str
 
 
 class LoginReq(BaseModel):
@@ -582,13 +636,19 @@ async def lifespan(app: FastAPI):
         log.exception("MQTT client failed to start")
 
     task = asyncio.create_task(_online_check_loop())
+    watchdog_task = asyncio.create_task(_heartbeat_watchdog())
 
     try:
         yield
     finally:
         task.cancel()
+        watchdog_task.cancel()
         try:
             await task
+        except asyncio.CancelledError:
+            pass
+        try:
+            await watchdog_task
         except asyncio.CancelledError:
             pass
         try:
@@ -633,21 +693,65 @@ async def health():
     }
 
 
+@app.post("/app/heartbeat")
+async def app_heartbeat():
+    global _last_heartbeat_ts
+    _last_heartbeat_ts = time.time()
+    return {"ok": True}
+
+
+@app.post("/app/close")
+async def app_close():
+    _request_shutdown("UI closed")
+    return {"ok": True}  # unreachable once os._exit() runs; harmless if it ever isn't
+
+
 # ── Auth ──────────────────────────────────────────────────────────────────
 
 MIN_PASSWORD_LEN = 8
 
 
+@app.post("/auth/signup/send-otp")
+async def auth_signup_send_otp(req: SendSignupOtpReq):
+    email = req.email.strip().lower()
+    if "@" not in email or "." not in email.split("@")[-1]:
+        raise HTTPException(400, "invalid email address")
+    if db.get_user_by_email(email) is not None:
+        raise HTTPException(409, "an account with this email already exists")
+    code = otp_module.generate_and_store_otp(email)
+    # OTP is keyed by (and verified against) the signup email regardless —
+    # only the actual SMTP recipient changes when this override is set.
+    recipient = get_settings().otp_static_recipient.strip() or email
+    try:
+        otp_module.send_otp_email(recipient, code)
+    except Exception as e:
+        raise HTTPException(500, f"failed to send verification email: {e}")
+    # The UI shows this back to the operator ("code sent to ___") — must be
+    # the real recipient, not the signup email, or the two visibly disagree
+    # whenever HERMES_OTP_STATIC_RECIPIENT is set.
+    return {"ok": True, "sent_to": recipient}
+
+
 @app.post("/auth/signup")
 async def auth_signup(req: SignupReq):
     username = req.username.strip()
+    email = req.email.strip().lower()
     if len(username) < 3:
         raise HTTPException(400, "username must be at least 3 characters")
+    if "@" not in email:
+        raise HTTPException(400, "invalid email address")
     if len(req.password) < MIN_PASSWORD_LEN:
         raise HTTPException(400, f"password must be at least {MIN_PASSWORD_LEN} characters")
     if db.get_user_by_username(username) is not None:
         raise HTTPException(409, "username already taken")
-    row = db.create_user(username, hash_password(req.password))
+    if db.get_user_by_email(email) is not None:
+        raise HTTPException(409, "an account with this email already exists")
+    if not otp_module.verify_otp(email, req.otp):
+        raise HTTPException(400, "invalid or expired verification code")
+    # Every signup becomes Engineer directly — the OTP gate (verified above,
+    # possibly redirected to one admin inbox via HERMES_OTP_STATIC_RECIPIENT)
+    # is this app's actual approval step, not a role picker on the form.
+    row = db.create_user(username, hash_password(req.password), email=email, role="engineer")
     token = create_access_token(row["id"], row["username"], row["role"])
     return {"token": token, "user": {"id": row["id"], "username": row["username"], "role": row["role"]}}
 
@@ -1243,15 +1347,17 @@ def _frame_to_mqtt(frame_str: str) -> None:
 
 
 async def _run_hardware_can_bridge(ws: WebSocket, iface: str, cfg: dict) -> None:
-    """Bridges a real USB-CAN adapter — Waveshare CANalyst-II via python-can, or
-    a generic serial/slcan adapter via pyserial — to this WebSocket, using the
-    same 'ID#DATA' hex-frame wire format the MQTT bridge already speaks, so
+    """Bridges a real USB-CAN adapter — Waveshare CANalyst-II via python-can,
+    Waveshare USB-CAN-FD via ControlCANFD.dll (ota/zcanfd.py), or a generic
+    serial/slcan adapter via pyserial — to this WebSocket, using the same
+    'ID#DATA' hex-frame wire format the MQTT bridge already speaks, so
     TcpContext.tsx needs no changes to how it renders or sends frames.
     Blocking adapter calls run in a thread executor so they never stall the
     event loop; this session owns the adapter exclusively until disconnect."""
     loop = asyncio.get_running_loop()
     bus = None
     ser = None
+    zfd = None
 
     if iface == "canalystii":
         channel = int(cfg.get("channel", 0))
@@ -1264,6 +1370,17 @@ async def _run_hardware_can_bridge(ws: WebSocket, iface: str, cfg: dict) -> None
             await ws.send_json({"error": f"Failed to open USB-CAN-B: {e}"})
             return
         await ws.send_json({"status": "SERIAL_CONNECTED", "message": f"USB-CAN-B CAN{channel + 1} @ {bitrate} bps"})
+    elif iface == "usbcanfd":
+        channel = int(cfg.get("channel", 0))
+        bitrate = int(cfg.get("bitrate", 500000))
+        await ws.send_json({"status": f"Opening USB-CAN-FD channel {channel} at {bitrate} bps..."})
+        try:
+            from . import zcanfd
+            zfd = zcanfd.ZcanFdBus(channel=channel, bitrate=bitrate)
+        except Exception as e:
+            await ws.send_json({"error": f"Failed to open USB-CAN-FD: {e}"})
+            return
+        await ws.send_json({"status": "SERIAL_CONNECTED", "message": f"USB-CAN-FD channel {channel} @ {bitrate} bps"})
     else:
         com_port = cfg.get("com_port", "")
         baud_rate = int(cfg.get("baud_rate", 115200))
@@ -1280,16 +1397,56 @@ async def _run_hardware_can_bridge(ws: WebSocket, iface: str, cfg: dict) -> None
         await ws.send_json({"status": "SERIAL_CONNECTED", "message": f"Serial CAN link on {com_port}"})
 
     bridge_open = True
+    ZFD_STALL_TIMEOUT_S = 3.0  # zfd.recv() should return within ~100-150ms even
+    # with nothing to read (that's its own internal wait) — reported symptom
+    # was the adapter going silent after ~2h of continuous uptime with no
+    # error, only fixed by a full app restart. That fits a vendor-DLL receive
+    # call that gets wedged in the background thread and simply never returns
+    # again: the WebSocket stays open (still "connected") but no frame ever
+    # follows. A stuck call can't be cancelled (ctypes has no interrupt), so
+    # instead of waiting forever this abandons that call and opens a fresh
+    # device handle — self-healing without needing a restart.
+    async def _reopen_zfd(ws_status_prefix: str) -> bool:
+        nonlocal zfd
+        await ws.send_json({"status": f"USB-CAN-FD channel {channel} {ws_status_prefix} — reopening..."})
+        try:
+            from . import zcanfd
+            zfd = zcanfd.ZcanFdBus(channel=channel, bitrate=bitrate)
+        except Exception as e:
+            await ws.send_json({"error": f"USB-CAN-FD recovery failed: {e}"})
+            return False
+        await ws.send_json({
+            "status": "SERIAL_CONNECTED",
+            "message": f"USB-CAN-FD channel {channel} @ {bitrate} bps (recovered)",
+        })
+        return True
 
     async def bus_to_ws() -> None:
-        nonlocal bridge_open
+        nonlocal bridge_open, zfd
         try:
             while bridge_open:
                 if bus is not None:
                     msg = await loop.run_in_executor(None, lambda: bus.recv(timeout=0.1))
                     if msg is None:
                         continue
-                    frame_text = f"{msg.arbitration_id:03X}#{msg.data.hex().upper()}"
+                    frame_texts = [f"{msg.arbitration_id:03X}#{msg.data.hex().upper()}"]
+                elif zfd is not None:
+                    try:
+                        frames = await asyncio.wait_for(
+                            loop.run_in_executor(None, lambda: zfd.recv(timeout_ms=100)),
+                            timeout=ZFD_STALL_TIMEOUT_S,
+                        )
+                    except asyncio.TimeoutError:
+                        log.warning(
+                            "USB-CAN-FD recv() stalled for %.0fs on channel %s — reopening device handle",
+                            ZFD_STALL_TIMEOUT_S, channel,
+                        )
+                        if not await _reopen_zfd("stalled"):
+                            break
+                        continue
+                    if not frames:
+                        continue
+                    frame_texts = [f"{can_id:03X}#{data.hex().upper()}" for can_id, data in frames]
                 else:
                     chunk = await loop.run_in_executor(None, lambda: ser.read(ser.in_waiting or 1))
                     if not chunk:
@@ -1297,11 +1454,13 @@ async def _run_hardware_can_bridge(ws: WebSocket, iface: str, cfg: dict) -> None
                     frame_text = chunk.decode("utf-8", errors="replace").strip()
                     if "#" not in frame_text:
                         continue
-                await ws.send_json({
-                    "message": (frame_text + "\n").encode("utf-8").hex(),
-                    "format": "hex",
-                    "timestamp": _iso_now(),
-                })
+                    frame_texts = [frame_text]
+                for frame_text in frame_texts:
+                    await ws.send_json({
+                        "message": (frame_text + "\n").encode("utf-8").hex(),
+                        "format": "hex",
+                        "timestamp": _iso_now(),
+                    })
         except Exception:
             log.exception("usb-can bus_to_ws error")
         finally:
@@ -1327,6 +1486,26 @@ async def _run_hardware_can_bridge(ws: WebSocket, iface: str, cfg: dict) -> None
                         import can
                         msg = can.Message(arbitration_id=can_id, data=payload, is_extended_id=False)
                         await loop.run_in_executor(None, lambda m=msg: bus.send(m))
+                    elif zfd is not None:
+                        sent_ok = await loop.run_in_executor(None, lambda cid=can_id, p=payload: zfd.send(cid, p))
+                        if not sent_ok:
+                            # ZCAN_Transmit reports whether the frame was
+                            # actually ACKed on the bus, not just handed to
+                            # the driver — classic CAN requires at least one
+                            # other live node to ACK for this to succeed.
+                            # Silently dropping this made every downstream
+                            # "no response" look like a board problem when
+                            # the real failure was our own frame never
+                            # getting onto the bus in the first place.
+                            # Server-side log only — NOT pushed to the frontend
+                            # as a status update. A single Single Read cycles
+                            # through 6 registers x up to 3 retries, so pushing
+                            # a status message per failed TX flooded the UI's
+                            # connection-status text with up to 18 rapid
+                            # updates per click — the actual "glitch during
+                            # Read" being reported, self-inflicted by this
+                            # diagnostic in the first place.
+                            log.warning("USB-CAN-FD TX not acknowledged on bus: %03X#%s", can_id, payload.hex().upper())
                     elif ser is not None:
                         await loop.run_in_executor(None, lambda l=line: ser.write((l + "\n").encode()))
         except WebSocketDisconnect:
@@ -1342,6 +1521,11 @@ async def _run_hardware_can_bridge(ws: WebSocket, iface: str, cfg: dict) -> None
         if bus is not None:
             try:
                 bus.shutdown()
+            except Exception:
+                pass
+        if zfd is not None:
+            try:
+                zfd.close()
             except Exception:
                 pass
         if ser is not None:
@@ -1372,7 +1556,7 @@ async def ws_bus(ws: WebSocket, token: Optional[str] = Query(None)):
             log.info("bus bridge config: %s", first[:120])
 
         iface = cfg.get("interface", "mqtt")
-        if iface in ("canalystii", "serial"):
+        if iface in ("canalystii", "serial", "usbcanfd"):
             await _run_hardware_can_bridge(ws, iface, cfg)
             return
 

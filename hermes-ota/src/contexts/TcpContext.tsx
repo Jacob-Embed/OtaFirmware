@@ -38,8 +38,8 @@ export interface DetectedDevice {
 // not be used here.
 export function formatEndpoint(endpoint: ActiveEndpoint | null): string {
   if (!endpoint) return "";
-  if (endpoint.protocol !== "usb-can") return `${endpoint.ip}:${endpoint.port}`;
-  if (endpoint.canInterface === "canalystii") return `CAN${(endpoint.channel ?? 0) + 1} @ ${endpoint.baudRate || 500000}bps`;
+  if (endpoint.protocol !== "usb-can" && endpoint.protocol !== "usb-can-fd") return `${endpoint.ip}:${endpoint.port}`;
+  if (endpoint.canInterface === "canalystii" || endpoint.canInterface === "usbcanfd") return `CAN${(endpoint.channel ?? 0) + 1} @ ${endpoint.baudRate || 500000}bps`;
   return endpoint.comPort || "USB-CAN";
 }
 
@@ -123,7 +123,23 @@ export const TcpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     } catch {}
   }, [usbCanSelectedDevice, usbCanChannel]);
   const wsRef = useRef<WebSocket | null>(null);
-  const hasAutoReconnected = useRef(false);
+  // Distinguishes "user clicked Go OFF Bus" from "the socket just dropped on
+  // its own" — ws.onclose fires for both, but only the latter should trigger
+  // an automatic reconnect. Without this, any transient WS hiccup (a missed
+  // ping, a brief network blip) permanently ends the session until the user
+  // manually reconnects, even though nothing about their intent changed.
+  const intentionalDisconnectRef = useRef(false);
+  // Exponential backoff for the auto-reconnect below. Without this, two
+  // browser tabs/windows both holding the same exclusive USB-CAN hardware
+  // (only one can actually have it open at a time) turn a single contention
+  // event into an infinite tug-of-war — each tab's own auto-reconnect steals
+  // the device back from the other within ~400ms, forever, which is exactly
+  // what a rapid usbcanfd/canalystii flip-flop in the backend log turned out
+  // to be. A connection that stays open for a real stretch resets the delay
+  // back to fast; one that fails almost immediately backs off hard instead
+  // of retrying in a tight loop.
+  const reconnectDelayRef = useRef(400);
+  const lastOpenAtRef = useRef(0);
   const isTauri = typeof window !== 'undefined' && !!(window as any).__TAURI_INTERNALS__;
 
   // Lifetime counters (not limited by feed buffer)
@@ -148,6 +164,7 @@ export const TcpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const clearFeed = () => { setFeed([]); setRxCount(0); setTxCount(0); };
 
   const disconnect = () => {
+    intentionalDisconnectRef.current = true;
     if (wsRef.current) {
         wsRef.current.close();
         wsRef.current = null;
@@ -158,6 +175,7 @@ export const TcpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const connect = (ip: string, port: string, protocol: string, comPort?: string, baudRate?: number, canInterface?: string, channel?: number) => {
+    intentionalDisconnectRef.current = false;
     if (wsRef.current) {
       wsRef.current.close();
       wsRef.current = null;
@@ -168,7 +186,7 @@ export const TcpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       window.localStorage.setItem(ENDPOINT_STORAGE_KEY, JSON.stringify(endpoint));
     } catch {}
 
-    const isSerial = protocol === "usb-can";
+    const isSerial = protocol === "usb-can" || protocol === "usb-can-fd";
 
     if (isTauri && !isSerial) {
       setStatus(`Connecting (${protocol.toUpperCase()} Native)...`);
@@ -236,13 +254,16 @@ export const TcpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       };
 
       ws.onopen = () => {
+        lastOpenAtRef.current = Date.now();
         // Hermes bus bridge config. For MQTT the backend just attaches to its
         // own embedded broker; for a real USB-CAN adapter the backend opens
         // that hardware directly for the lifetime of this WS connection.
         const cfg = isSerial
           ? canInterface === "canalystii"
             ? { interface: "canalystii", channel: channel ?? 0, bitrate: baudRate || 500000 }
-            : { interface: "serial", com_port: comPort, baud_rate: baudRate || 115200 }
+            : canInterface === "usbcanfd"
+              ? { interface: "usbcanfd", channel: channel ?? 0, bitrate: baudRate || 500000 }
+              : { interface: "serial", com_port: comPort, baud_rate: baudRate || 115200 }
           : {
               interface: "mqtt",
               broker_host: ip || "localhost",
@@ -254,8 +275,28 @@ export const TcpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       ws.onerror = (e) => console.error("[WS] error", e);
       ws.onclose = (e) => {
         console.log("[WS] closed", e.code, e.reason);
-        setStatus("Bridge Disconnected");
-        setActiveEndpoint(null);
+        // Only give up and clear the connection if the user actually clicked
+        // Go OFF Bus — a WS can drop on its own (a missed ping, a brief
+        // network blip) with no change in the user's actual intent to stay
+        // connected. Without this, any transient drop permanently ended the
+        // session until a manual reconnect, even mid-active-use.
+        if (intentionalDisconnectRef.current) {
+          setStatus("Disconnected");
+          setActiveEndpoint(null);
+          return;
+        }
+        // A connection that stayed open for a real stretch failing is a
+        // genuine transient blip — retry fast. One that failed almost
+        // immediately (another tab/window fighting over the same exclusive
+        // hardware, a device that refuses to open right now, etc.) should
+        // back off instead of hammering it in a tight loop.
+        const stableForMs = Date.now() - lastOpenAtRef.current;
+        reconnectDelayRef.current = stableForMs > 3000 ? 400 : Math.min(reconnectDelayRef.current * 2, 8000);
+        setStatus("Bridge Disconnected — reconnecting...");
+        setTimeout(() => {
+          if (intentionalDisconnectRef.current) return;
+          connect(ip, port, protocol, comPort, baudRate, canInterface, channel);
+        }, reconnectDelayRef.current);
       };
       wsRef.current = ws;
     }
@@ -326,17 +367,6 @@ export const TcpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       };
     }
   }, [isTauri]);
-
-  // Auto-reconnect on mount if an endpoint is persisted (survives page refresh).
-  useEffect(() => {
-    if (hasAutoReconnected.current) return;
-    const saved = readStoredEndpoint();
-    if (saved) {
-      hasAutoReconnected.current = true;
-      connect(saved.ip, saved.port, saved.protocol, saved.comPort, saved.baudRate, saved.canInterface, saved.channel);
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
 
   return (
     <TcpContext.Provider value={{

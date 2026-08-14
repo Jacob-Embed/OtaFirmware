@@ -115,6 +115,11 @@ CREATE TABLE IF NOT EXISTS users (
     created_at      DOUBLE PRECISION NOT NULL
 );
 ALTER TABLE users ADD COLUMN IF NOT EXISTS role TEXT NOT NULL DEFAULT 'operator';
+-- Nullable: pre-existing accounts created before email/OTP signup was added
+-- have no email on file. Only new signups are required (enforced in the API
+-- layer, not here) to provide one.
+ALTER TABLE users ADD COLUMN IF NOT EXISTS email TEXT;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email ON users(email) WHERE email IS NOT NULL;
 """
 
 
@@ -403,11 +408,11 @@ def get_ota_session(session_id: str) -> Optional[Dict[str, Any]]:
 
 # ── users ───────────────────────────────────────────────────────────────
 
-def create_user(username: str, password_hash: str, role: str = "operator") -> Dict[str, Any]:
+def create_user(username: str, password_hash: str, email: Optional[str] = None, role: str = "operator") -> Dict[str, Any]:
     row = _q_one(
-        "INSERT INTO users (username, password_hash, role, created_at) VALUES (%s, %s, %s, %s) "
-        "RETURNING id, username, role, created_at",
-        (username, password_hash, role, time.time()),
+        "INSERT INTO users (username, password_hash, email, role, created_at) VALUES (%s, %s, %s, %s, %s) "
+        "RETURNING id, username, email, role, created_at",
+        (username, password_hash, email, role, time.time()),
     )
     audit("USER_SIGNUP", f"username={username} role={role}")
     return dict(row) if row else {}
@@ -415,6 +420,10 @@ def create_user(username: str, password_hash: str, role: str = "operator") -> Di
 
 def get_user_by_username(username: str) -> Optional[Dict[str, Any]]:
     return _q_one("SELECT * FROM users WHERE username=%s", (username,))
+
+
+def get_user_by_email(email: str) -> Optional[Dict[str, Any]]:
+    return _q_one("SELECT * FROM users WHERE email=%s", (email,))
 
 
 def get_user_by_id(user_id: int) -> Optional[Dict[str, Any]]:

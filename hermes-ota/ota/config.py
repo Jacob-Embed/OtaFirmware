@@ -9,6 +9,7 @@ import sys
 from pathlib import Path
 from typing import List, Optional
 
+from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # Packaged exe (PyInstaller): __file__ resolves inside the temp extraction
@@ -20,6 +21,29 @@ if getattr(sys, "frozen", False):
 else:
     ROOT = Path(__file__).resolve().parent
     _ENV_FILE = ROOT.parent / ".env"
+
+# Fixed key so a value encrypted with `python -m ota.encrypt_secret` can be
+# decrypted here at load time. This ONLY keeps a secret out of plain sight
+# for someone opening .env in a text editor — the key ships inside this same
+# app, so it doesn't defend against someone extracting it from the packaged
+# exe itself (not achievable for a PyInstaller/Python build; see
+# OTA_MANUAL.md). Not user-configurable on purpose: the whole point is the
+# app can always decrypt values it (or another copy of it) encrypted.
+_ENC_PREFIX = "enc:"
+_FERNET_KEY = b"PYWuckUY8A_tE4dxEtPSd7GjMOCmX5UYA4rNxrsJwP4="
+
+
+def _decrypt_if_encrypted(value: str) -> str:
+    if not value or not value.startswith(_ENC_PREFIX):
+        return value
+    from cryptography.fernet import Fernet, InvalidToken
+    try:
+        return Fernet(_FERNET_KEY).decrypt(value[len(_ENC_PREFIX):].encode()).decode()
+    except (InvalidToken, ValueError):
+        # Leave as-is on a bad/corrupted token rather than crash at import
+        # time — whatever uses this value downstream (SMTP login, JWT
+        # signing) will fail with its own clear error instead.
+        return value
 
 
 class Settings(BaseSettings):
@@ -55,7 +79,32 @@ class Settings(BaseSettings):
     # ── Auth — JWT signing secret. Dev default is fine on localhost (same
     # posture as broker_allow_anonymous below); set HERMES_JWT_SECRET in prod.
     jwt_secret: str = "dev-insecure-secret-change-me"
-    jwt_expires_days: int = 7
+    jwt_expires_days: int = 5
+
+    # ── Email (signup OTP verification) — Gmail SMTP by default. HERMES_SMTP_USER
+    # is the sending Gmail address; HERMES_SMTP_PASSWORD must be a Gmail "App
+    # Password" (myaccount.google.com/apppasswords, requires 2FA enabled on that
+    # account) — NOT the normal account password, Google rejects that over SMTP.
+    smtp_host: str = "smtp.gmail.com"
+    smtp_port: int = 587
+    smtp_user: str = ""
+    smtp_password: str = ""
+    smtp_from: str = ""  # defaults to smtp_user if left blank
+    otp_expires_minutes: int = 5
+    # When set, every signup OTP is delivered here instead of to whatever
+    # email the signup form was filled in with — e.g. so one admin inbox
+    # sees (and hands out) every code rather than each requester's own inbox
+    # proving they own that address. Leave blank for the normal behavior
+    # (code goes to the address actually being registered).
+    otp_static_recipient: str = ""
+
+    # Transparently decrypts an "enc:..." value from .env (see
+    # _decrypt_if_encrypted above) — a plain, un-prefixed value just passes
+    # through unchanged, so this is fully backward compatible.
+    @field_validator("jwt_secret", "smtp_password", mode="after")
+    @classmethod
+    def _decrypt_secret(cls, v: str) -> str:
+        return _decrypt_if_encrypted(v)
 
     # ── MQTT auth (used when not using mTLS) ──
     broker_username: Optional[str] = None

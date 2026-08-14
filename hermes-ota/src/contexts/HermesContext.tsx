@@ -144,7 +144,8 @@ interface HermesContextValue {
   token: string | null;
   user: AuthUser | null;
   login: (username: string, password: string) => Promise<void>;
-  signup: (username: string, password: string) => Promise<void>;
+  sendSignupOtp: (email: string) => Promise<string>;
+  signup: (username: string, email: string, password: string, otp: string) => Promise<void>;
   logout: () => Promise<void>;
 
   connected: boolean;
@@ -263,6 +264,30 @@ export function HermesProvider({ children }: { children: ReactNode }) {
     }
   }, [otaFileName, otaFileBytes, otaFwMajor, otaFwMinor]);
 
+  // Tells the backend process the UI is still open. The packaged exe has no
+  // window-close hook of its own (the browser window is a separate OS
+  // process from the Python server), so without this the server just keeps
+  // running forever after the window closes — the heartbeat timeout on the
+  // backend is what lets it notice and fully exit.
+  //
+  // Deliberately does NOT also fire an immediate close signal on
+  // beforeunload/pagehide anymore — those fire for ANY tab closing or
+  // reloading (including just refreshing this same tab, or closing one of
+  // several open tabs), and there is no way to tell "the user is truly done
+  // with the app" apart from "this one tab happened to unload." An instant
+  // close-on-unload was killing the entire backend — CAN session, embedded
+  // Postgres, everything — out from under an active connection just from a
+  // page refresh. Relying solely on the heartbeat lapsing (see main.py's
+  // _HEARTBEAT_TIMEOUT_S) means a real close still cleans up, just up to
+  // that timeout later instead of instantly — a far better trade than
+  // randomly killing a live session.
+  useEffect(() => {
+    const ping = () => { fetch(`${API_BASE}/app/heartbeat`, { method: "POST" }).catch(() => {}); };
+    ping();
+    const id = setInterval(ping, 3000);
+    return () => clearInterval(id);
+  }, []);
+
   const [bulkTransport, setBulkTransportState] = useState<BulkTransport>("http");
   const [tcpPushState, setTcpPushState] = useState<TcpPushState>({ state: "stopped", error: null, port: null });
 
@@ -305,7 +330,17 @@ export function HermesProvider({ children }: { children: ReactNode }) {
       if (!res.ok) {
         if (res.status === 401) clearAuth();
         const text = await res.text().catch(() => res.statusText);
-        throw new Error(`${res.status} ${text}`);
+        // FastAPI's HTTPException body is {"detail": "..."} — surface just
+        // that human-readable message, not the raw "400 {...}" blob (which
+        // is what every toast.error(...) description was showing verbatim).
+        let message = text || res.statusText;
+        try {
+          const parsed = JSON.parse(text);
+          if (typeof parsed?.detail === "string") message = parsed.detail;
+        } catch {
+          /* not JSON — fall back to the raw text as-is */
+        }
+        throw new Error(message);
       }
       if (res.headers.get("content-type")?.includes("application/json")) {
         return res.json();
@@ -320,8 +355,17 @@ export function HermesProvider({ children }: { children: ReactNode }) {
     persistAuth(res.token, res.user);
   }, [api, persistAuth]);
 
-  const signup = useCallback(async (username: string, password: string) => {
-    const res = await api("/auth/signup", { method: "POST", body: JSON.stringify({ username, password }) });
+  // Returns where the code actually went — normally the same address, but
+  // can differ if the backend's HERMES_OTP_STATIC_RECIPIENT redirects every
+  // signup OTP to one fixed inbox; the caller should display THIS, not the
+  // email the operator typed, or the two visibly disagree.
+  const sendSignupOtp = useCallback(async (email: string): Promise<string> => {
+    const res = await api("/auth/signup/send-otp", { method: "POST", body: JSON.stringify({ email }) });
+    return res?.sent_to ?? email;
+  }, [api]);
+
+  const signup = useCallback(async (username: string, email: string, password: string, otp: string) => {
+    const res = await api("/auth/signup", { method: "POST", body: JSON.stringify({ username, email, password, otp }) });
     persistAuth(res.token, res.user);
   }, [api, persistAuth]);
 
@@ -554,6 +598,7 @@ export function HermesProvider({ children }: { children: ReactNode }) {
       token,
       user,
       login,
+      sendSignupOtp,
       signup,
       logout,
       connected,
@@ -593,7 +638,7 @@ export function HermesProvider({ children }: { children: ReactNode }) {
       setOtaFwMinor,
     }),
     [
-      config, setConfig, token, user, login, signup, logout, connected, brokerState, boards, sessions, events,
+      config, setConfig, token, user, login, sendSignupOtp, signup, logout, connected, brokerState, boards, sessions, events,
       firmwareLibrary, activeFirmwareName, activeFirmware, uploadFirmware, activateFirmware, overrideFirmwareVersion, deleteFirmware,
       bulkTransport, setBulkTransport, tcpPushState, startTcpPush, stopTcpPush,
       serialPorts, refreshSerialPorts, serialLinkState, connectSerial, disconnectSerial,
