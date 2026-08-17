@@ -14,7 +14,7 @@ import { formatEndpoint } from "@/contexts/TcpContext";
  * REAL, dynamically-sized fleet (whatever's actually in BoardContext) rather
  * than a static 1..100 roster — with only a handful of real boards, 100
  * mostly-empty placeholder tiles is noise, not signal. A "Node N" board
- * shows its real per-channel (J11/J12/J5/J7) sequencer state, discovered
+ * shows its real per-channel (J11/J12/J9/J10) sequencer state, discovered
  * from live CAN traffic the same way SequenceControl.tsx/BoardControl.tsx
  * do; any other board (e.g. the temporary Demo Board, or a Hermes/MQTT
  * board) shows its real digital inputs instead, since it has no sequencer.
@@ -35,8 +35,8 @@ const ONLINE_WINDOW_MS = 800; // SRS UI-F-09
 const CHANNELS: { id: number; label: string }[] = [
   { id: 0, label: "J11" },
   { id: 1, label: "J12" },
-  { id: 2, label: "J5" },
-  { id: 3, label: "J7" },
+  { id: 2, label: "J9" },
+  { id: 3, label: "J10" },
 ];
 
 interface ChannelState {

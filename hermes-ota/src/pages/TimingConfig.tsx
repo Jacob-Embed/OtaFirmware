@@ -30,6 +30,7 @@ import {
 import { toast } from "sonner";
 import { useTcpStream } from "@/hooks/useTcpStream";
 import { formatEndpoint } from "@/contexts/TcpContext";
+import { useBoards } from "@/contexts/BoardContext";
 
 /**
  * Timing Configuration Screen
@@ -58,6 +59,16 @@ const CAN_RX_BASE     = 0x180;
 const CAN_RX_MAX      = 0x1E4;
 const INPUT_RX_BASE   = 0x280;
 const INPUT_RX_MAX    = 0x2E4;
+
+// SRS Rev 3.0 UI-F-69/70/71 — bit-packed Write All / Read All. One frame
+// carries all 6 timing registers for a channel instead of 6 (or 24, for
+// all-channel writes) individual register frames.
+//   TX 0x300+N, DLC=8 : bit-packed Write All (see packTimingBits)
+//   TX 0x300+N, DLC=1 : [channel] — Read All request
+//   RX 0x380+N, DLC=8 : bit-packed Read All response (same layout)
+const CAN_WRITE_ALL_BASE = 0x300;
+const CAN_READ_ALL_RESP_BASE = 0x380;
+const CAN_READ_ALL_RESP_MAX = 0x3E4;
 
 const ONLINE_WINDOW_MS = 800;
 
@@ -92,8 +103,8 @@ const READ_CONFIRM_WAIT_MS = 400;  // silently drops some responses often
 const CHANNELS: { id: number; label: string }[] = [
   { id: 0, label: "J11" },
   { id: 1, label: "J12" },
-  { id: 2, label: "J5"  },
-  { id: 3, label: "J7"  },
+  { id: 2, label: "J9"  },
+  { id: 3, label: "J10" },
 ];
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -158,6 +169,58 @@ const buildReadFrame  = (nid: number, ch: number, reg: number) =>
 const buildWriteFrame = (nid: number, ch: number, reg: number, value: number) =>
   buildFrame(nid, ch, reg, CMD_WRITE, value);
 
+// ── Bit-packed Write All / Read All (SRS §9.4, UI-F-69/70/71) ──────────────
+// One 64-bit value spanning all 8 bytes, MSB-first:
+//   bits 63-62 channel (2b) | 61-52 cutter_delay | 51-42 tailend_delay |
+//   41-32 threading_on | 31-22 suction_off | 21-12 yb_delay | 11-2 ack_delay
+//   (10 bits each) | bit 1 broadcast-to-all-4-channels flag | bit 0 reserved
+//
+// Built as two plain 32-bit words instead of a single 64-bit value — JS
+// bitwise ops are 32-bit only, and the field boundaries happen to split
+// exactly at bit 32: channel+cutter+tailend+threading = 2+10+10+10 = 32
+// bits (the high word), suction+yb+ack+flag+reserved = 10+10+10+1+1 = 32
+// bits (the low word). `>>> 0` forces each word to unsigned 32-bit so the
+// byte extraction below never sees a negative JS number.
+function packTimingWords(channel: number, values: number[], broadcast: boolean): [number, number] {
+  const [cutter, tailend, threading, suction, yb, ack] = values;
+  const hi = (((channel & 0x3) << 30) | ((cutter & 0x3FF) << 20) | ((tailend & 0x3FF) << 10) | (threading & 0x3FF)) >>> 0;
+  const lo = (((suction & 0x3FF) << 22) | ((yb & 0x3FF) << 12) | ((ack & 0x3FF) << 2) | (broadcast ? 0x2 : 0)) >>> 0;
+  return [hi, lo];
+}
+
+function unpackTimingBits(dataBytes: number[]): { channel: number; values: number[] } | null {
+  if (dataBytes.length < 8) return null;
+  const hi = (((dataBytes[0] << 24) | (dataBytes[1] << 16) | (dataBytes[2] << 8) | dataBytes[3]) >>> 0);
+  const lo = (((dataBytes[4] << 24) | (dataBytes[5] << 16) | (dataBytes[6] << 8) | dataBytes[7]) >>> 0);
+  const channel = (hi >>> 30) & 0x3;
+  const cutter = (hi >>> 20) & 0x3FF;
+  const tailend = (hi >>> 10) & 0x3FF;
+  const threading = hi & 0x3FF;
+  const suction = (lo >>> 22) & 0x3FF;
+  const yb = (lo >>> 12) & 0x3FF;
+  const ack = (lo >>> 2) & 0x3FF;
+  return { channel, values: [cutter, tailend, threading, suction, yb, ack] };
+}
+
+function buildWriteAllFrame(nodeId: number, channel: number, values: number[], broadcast: boolean): string {
+  const id = (CAN_WRITE_ALL_BASE + nodeId).toString(16).toUpperCase().padStart(3, "0");
+  const [hi, lo] = packTimingWords(channel, values, broadcast);
+  const bytes = [
+    (hi >>> 24) & 0xFF, (hi >>> 16) & 0xFF, (hi >>> 8) & 0xFF, hi & 0xFF,
+    (lo >>> 24) & 0xFF, (lo >>> 16) & 0xFF, (lo >>> 8) & 0xFF, lo & 0xFF,
+  ];
+  const data = bytes.map((b) => b.toString(16).toUpperCase().padStart(2, "0")).join("");
+  return `${id}#${data}\n`;
+}
+
+// DLC=1 request — distinguished from the DLC=8 write by length, not a
+// command byte (there's no spare bit left in the packed layout for one).
+function buildReadAllRequest(nodeId: number, channel: number): string {
+  const id = (CAN_WRITE_ALL_BASE + nodeId).toString(16).toUpperCase().padStart(3, "0");
+  const data = (channel & 0xFF).toString(16).toUpperCase().padStart(2, "0");
+  return `${id}#${data}\n`;
+}
+
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
 const channelLabel = (ch: number) =>
@@ -171,6 +234,17 @@ const regLabel = (reg: number) =>
 
 export default function TimingConfig() {
   const { feed, status: tcpStatus, activeEndpoint, sendMessage } = useTcpStream();
+  const { getConfig } = useBoards();
+  // Shows the operator-assigned Board Configuration name instead of the raw
+  // NodeID wherever a board is picked from, falling back to "#N" for boards
+  // that haven't been given a custom name.
+  const boardLabelOf = useCallback(
+    (nid: number) => {
+      const name = getConfig(`Node ${nid}`).boardName;
+      return name || `#${nid}`;
+    },
+    [getConfig],
+  );
 
   const isConnected = useMemo(
     () =>
@@ -218,6 +292,12 @@ export default function TimingConfig() {
     if (fleetIds.length === 0) return;
     if (!fleetIds.includes(selectedNode)) setSelectedNode(fleetIds[0]);
   }, [fleetIds, selectedNode]);
+
+  // SRS Rev 3.0 UI-F-71 — "All Channels" mode for Read/Write All. Write
+  // broadcasts the currently-shown channel's 6 values to all 4 channels in
+  // one frame; Read has no broadcast equivalent (channels can legitimately
+  // hold different values), so it reads each of the 4 channels individually.
+  const [allChannels, setAllChannels] = useState(false);
 
   // ── Global Write panel state ────────────────────────────────────────
   const [bulkSelected, setBulkSelected]   = useState<Set<number>>(new Set());
@@ -302,12 +382,14 @@ export default function TimingConfig() {
         const canId = parseInt(line.slice(0, h).trim(), 16);
         if (Number.isNaN(canId)) continue;
 
-        // Discovery — any frame on 0x180+N or 0x280+N.
+        // Discovery — any frame on 0x180+N, 0x280+N, or 0x380+N.
         let discoveredNode: number | null = null;
         if (canId >= CAN_RX_BASE + 1 && canId <= CAN_RX_MAX) {
           discoveredNode = canId - CAN_RX_BASE;
         } else if (canId >= INPUT_RX_BASE + 1 && canId <= INPUT_RX_MAX) {
           discoveredNode = canId - INPUT_RX_BASE;
+        } else if (canId >= CAN_READ_ALL_RESP_BASE + 1 && canId <= CAN_READ_ALL_RESP_MAX) {
+          discoveredNode = canId - CAN_READ_ALL_RESP_BASE;
         }
         if (discoveredNode !== null) {
           const tsMs = new Date(f.timestamp).getTime() || Date.now();
@@ -315,7 +397,27 @@ export default function TimingConfig() {
           if (prev === undefined || tsMs > prev) seenNodes.set(discoveredNode, tsMs);
         }
 
-        // Only sequencer band carries the register frame layout.
+        // Bit-packed Read All response (UI-F-70) — one frame carries all 6
+        // registers for one channel; fan it out into the same regUpdates
+        // list individual READ_RESPONSE frames use, so every other consumer
+        // (savedValue/status logic, retry bookkeeping) needs no changes.
+        if (canId >= CAN_READ_ALL_RESP_BASE + 1 && canId <= CAN_READ_ALL_RESP_MAX) {
+          const nodeId = canId - CAN_READ_ALL_RESP_BASE;
+          const dataStr = line.slice(h + 1).trim();
+          const dataBytes: number[] = [];
+          for (let k = 0; k + 1 < dataStr.length && dataBytes.length < 8; k += 2) {
+            dataBytes.push(parseInt(dataStr.slice(k, k + 2), 16));
+          }
+          const unpacked = unpackTimingBits(dataBytes);
+          if (unpacked) {
+            REG_IDS.forEach((reg, i) => {
+              regUpdates.push({ nid: nodeId, ch: unpacked.channel, reg, value: unpacked.values[i] });
+            });
+          }
+          continue;
+        }
+
+        // Only sequencer band carries the per-register frame layout.
         if (canId < CAN_RX_BASE + 1 || canId > CAN_RX_MAX) continue;
         const nodeId = canId - CAN_RX_BASE;
 
@@ -513,30 +615,58 @@ export default function TimingConfig() {
     [readOne],
   );
 
-  // ── Per-Board actions (UI-F-21, UI-F-22) ────────────────────────────
+  // Sends the Read All request (UI-F-70, DLC=1 [channel] on 0x300+N) and
+  // waits for the bit-packed 0x380+N response, retrying on silence the same
+  // way readRegsWithRetry does — CAN reads still have no ack in this
+  // protocol, single frame or not.
+  const readAllWithRetry = useCallback(
+    async (nid: number, ch: number): Promise<boolean> => {
+      for (let attempt = 1; attempt <= READ_RETRY_ATTEMPTS; attempt++) {
+        const startTs = Date.now();
+        await sendOne(buildReadAllRequest(nid, ch));
+        await sleep(READ_CONFIRM_WAIT_MS);
+        const got = REG_IDS.some((reg) => {
+          const ts = lastRegResponseTsRef.current.get(keyOf(nid, ch, reg));
+          return ts !== undefined && ts >= startTs;
+        });
+        if (got) return true;
+      }
+      return false;
+    },
+    [sendOne],
+  );
+
+  // ── Per-Board actions (UI-F-69, UI-F-70, UI-F-71) ────────────────────
+  // Read All / Write All now use the bit-packed single-frame protocol
+  // (replacing the 6 sequential per-register frames UI-F-21/22 used) —
+  // per-register Read/Write below are unaffected, since those still touch
+  // just one register at a time.
   const onReadAll = useCallback(async () => {
     if (!isConnected) return toast.error("CAN not connected");
     if (singleOpBusy) return;
     setActiveSingleOp("readAll");
-    setSingleOpProgress({ done: 0, total: REG_IDS.length });
+    const channelsToRead = allChannels ? CHANNELS.map((c) => c.id) : [selectedCh];
+    setSingleOpProgress({ done: 0, total: channelsToRead.length });
     try {
-      const { confirmed, missing } = await readRegsWithRetry(
-        selectedNode, selectedCh, [...REG_IDS],
-        (done, total) => setSingleOpProgress({ done, total }),
-      );
-      if (missing.length > 0) {
-        toast.warning(`Single Read — ${confirmed.length}/${REG_IDS.length} confirmed`, {
-          description: `No response for: ${missing.map(regLabel).join(", ")}`,
+      let confirmedCount = 0;
+      for (let i = 0; i < channelsToRead.length; i++) {
+        if (await readAllWithRetry(selectedNode, channelsToRead[i])) confirmedCount++;
+        setSingleOpProgress({ done: i + 1, total: channelsToRead.length });
+      }
+      const label = allChannels ? "all 4 channels" : channelLabel(selectedCh);
+      if (confirmedCount === channelsToRead.length) {
+        toast.success(`Read All — ${channelsToRead.length}/${channelsToRead.length} channel(s) confirmed`, {
+          description: `Node ${selectedNode} · ${label} · 1 frame per channel`,
         });
       } else {
-        toast.success(`Single Read — ${REG_IDS.length}/${REG_IDS.length} confirmed`, {
-          description: `Node ${selectedNode} · ${channelLabel(selectedCh)}`,
+        toast.warning(`Read All — ${confirmedCount}/${channelsToRead.length} channel(s) confirmed`, {
+          description: `Node ${selectedNode} · ${label}`,
         });
       }
     } finally {
       setActiveSingleOp(null);
     }
-  }, [isConnected, singleOpBusy, readRegsWithRetry, selectedNode, selectedCh]);
+  }, [isConnected, singleOpBusy, allChannels, readAllWithRetry, selectedNode, selectedCh]);
 
   const onWriteAll = useCallback(async () => {
     if (!isConnected) return toast.error("CAN not connected");
@@ -552,35 +682,36 @@ export default function TimingConfig() {
       });
     }
     setActiveSingleOp("writeAll");
-    setSingleOpProgress({ done: 0, total: REG_IDS.length });
+    setSingleOpProgress({ done: 0, total: 1 });
     try {
-      let sent = 0;
-      for (let i = 0; i < REG_IDS.length; i++) {
-        const reg = REG_IDS[i];
-        const r = getReg(selectedNode, selectedCh, reg);
-        if (await writeOne(selectedNode, selectedCh, reg, r.value)) {
-          sent++;
-          markOptimisticallySaved(selectedNode, selectedCh, reg, r.value);
-        }
-        setSingleOpProgress({ done: i + 1, total: REG_IDS.length });
-        await sleep(WRITE_GAP_MS);
+      const values = REG_IDS.map((reg) => getReg(selectedNode, selectedCh, reg).value);
+      await sendOne(buildWriteAllFrame(selectedNode, selectedCh, values, allChannels));
+      // UI-F-71: broadcast applies these values to all 4 channels at once —
+      // mark all 4 optimistically saved; a plain single-channel write only
+      // touches the one channel actually addressed.
+      const targetChannels = allChannels ? CHANNELS.map((c) => c.id) : [selectedCh];
+      for (const ch of targetChannels) {
+        REG_IDS.forEach((reg, i) => markOptimisticallySaved(selectedNode, ch, reg, values[i]));
       }
-      // Verification reads (UI-F-22) — still run to correct the optimistic
-      // "Saved" above if the board's real value ever disagrees; retried the
-      // same way as Single Read so a dropped response doesn't leave a register
-      // stuck showing stale/blank state after a write that actually worked.
+      setSingleOpProgress({ done: 1, total: 1 });
+
+      // Verification (UI-F-22's intent, adapted to 1 frame): re-read to
+      // correct the optimistic "Saved" above if the board disagrees. Reading
+      // stays inherently per-channel even in broadcast mode (UI-F-71).
       await sleep(VERIFY_TIMEOUT_MS);
-      const { missing } = await readRegsWithRetry(
-        selectedNode, selectedCh, [...REG_IDS],
-        (done, total) => setSingleOpProgress({ done, total }),
-      );
-      toast.success(`Single Write — ${sent}/${REG_IDS.length} sent${missing.length ? `, ${missing.length} unconfirmed` : ""}`, {
-        description: `Node ${selectedNode} · ${channelLabel(selectedCh)}`,
+      let confirmedCount = 0;
+      for (let i = 0; i < targetChannels.length; i++) {
+        if (await readAllWithRetry(selectedNode, targetChannels[i])) confirmedCount++;
+        setSingleOpProgress({ done: i + 1, total: targetChannels.length });
+      }
+      const label = allChannels ? "broadcast to all 4 channels" : channelLabel(selectedCh);
+      toast.success(`Write All sent — 1 frame (${label})`, {
+        description: `Node ${selectedNode} · ${confirmedCount}/${targetChannels.length} channel(s) confirmed`,
       });
     } finally {
       setActiveSingleOp(null);
     }
-  }, [isConnected, singleOpBusy, getReg, writeOne, readRegsWithRetry, selectedNode, selectedCh, markOptimisticallySaved]);
+  }, [isConnected, singleOpBusy, getReg, selectedNode, selectedCh, allChannels, sendOne, markOptimisticallySaved, readAllWithRetry]);
 
   // ── Individual (single-register) read/write — the mass Read All/Write
   // All above always touch every register; these let the operator target
@@ -677,6 +808,11 @@ export default function TimingConfig() {
 
     const valuesByReg: Record<number, number> = {};
     for (const r of regsToWrite) valuesByReg[r] = getReg(selectedNode, selectedCh, r).value;
+    // UI-F-69: when every register is being written, one bit-packed frame
+    // replaces the 6 individual ones — a partial selection still needs the
+    // per-register frames since Write All has no way to leave a register
+    // untouched.
+    const useSingleFrame = regsToWrite.length === REG_IDS.length;
 
     setBulkRunning(true);
     setBulkResults([]);
@@ -687,21 +823,29 @@ export default function TimingConfig() {
       const nid = boards[i];
       let allOk = true;
       const failed: number[] = [];
-      for (const reg of regsToWrite) {
-        const ok = await writeOne(nid, selectedCh, reg, valuesByReg[reg]);
-        if (ok) markOptimisticallySaved(nid, selectedCh, reg, valuesByReg[reg]);
-        else { allOk = false; failed.push(reg); }
-        await sleep(WRITE_GAP_MS);
+      if (useSingleFrame) {
+        const values = REG_IDS.map((r) => valuesByReg[r]);
+        const ok = await sendOne(buildWriteAllFrame(nid, selectedCh, values, false));
+        if (ok) REG_IDS.forEach((reg, idx) => markOptimisticallySaved(nid, selectedCh, reg, values[idx]));
+        else { allOk = false; failed.push(...REG_IDS); }
+      } else {
+        for (const reg of regsToWrite) {
+          const ok = await writeOne(nid, selectedCh, reg, valuesByReg[reg]);
+          if (ok) markOptimisticallySaved(nid, selectedCh, reg, valuesByReg[reg]);
+          else { allOk = false; failed.push(reg); }
+          await sleep(WRITE_GAP_MS);
+        }
       }
       // Trigger a retried read-back so the per-Board panel reflects the new
       // state next time the operator inspects this node, even if a response
       // or two got dropped on the first pass.
-      await readRegsWithRetry(nid, selectedCh, regsToWrite);
+      if (useSingleFrame) await readAllWithRetry(nid, selectedCh);
+      else await readRegsWithRetry(nid, selectedCh, regsToWrite);
       results.push({
         nodeId: nid,
         ok: allOk,
         detail: allOk
-          ? `Wrote ${regsToWrite.length} regs · ${channelLabel(selectedCh)}`
+          ? `Wrote ${regsToWrite.length} regs · ${channelLabel(selectedCh)}${useSingleFrame ? " (1 frame)" : ""}`
           : `Failed: ${failed.map(regLabel).join(", ")}`,
       });
       setBulkResults([...results]);
@@ -712,7 +856,7 @@ export default function TimingConfig() {
     toast.success(`Global Write complete — ${okCount}/${boards.length} OK`);
   }, [
     isConnected, bulkSelected, bulkRegs, selectedNode, selectedCh,
-    activeNodes, writeOne, readRegsWithRetry, getReg, markOptimisticallySaved,
+    activeNodes, writeOne, readRegsWithRetry, readAllWithRetry, sendOne, getReg, markOptimisticallySaved,
   ]);
 
   // ── CSV Import (UI-F-27) ───────────────────────────────────────────
@@ -837,7 +981,7 @@ export default function TimingConfig() {
                     <SelectItem value="1">#1</SelectItem>
                   ) : (
                     fleetIds.map((n) => (
-                      <SelectItem key={n} value={String(n)}>#{n} {onlineIds.has(n) ? "●" : ""}</SelectItem>
+                      <SelectItem key={n} value={String(n)}>{boardLabelOf(n)} {onlineIds.has(n) ? "●" : ""}</SelectItem>
                     ))
                   )}
                 </SelectContent>
@@ -852,12 +996,19 @@ export default function TimingConfig() {
                   ))}
                 </SelectContent>
               </Select>
+              <label
+                className="flex items-center gap-1.5 px-2 h-8 rounded border border-border text-[11px] cursor-pointer"
+                title="Write: broadcasts these 6 values to all 4 channels in one frame (UI-F-71). Read: reads each of the 4 channels individually and displays each one's values in turn."
+              >
+                <Checkbox checked={allChannels} onCheckedChange={(v) => setAllChannels(!!v)} />
+                All Channels
+              </label>
               <Button
                 onClick={onReadAll}
                 disabled={!isConnected || singleOpBusy}
                 variant="outline"
                 size="sm"
-                title="Reads all 6 registers for this board in one operation — all requests fire immediately, then confirmed together in a single pass."
+                title="Reads all 6 registers for this board in one bit-packed frame per channel (UI-F-70)."
               >
                 {activeSingleOp === "readAll" ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : "Read"}
               </Button>
@@ -866,7 +1017,7 @@ export default function TimingConfig() {
                 disabled={!isConnected || singleOpBusy}
                 size="sm"
                 className="bg-slate-900 hover:bg-slate-800 text-white dark:bg-slate-100 dark:hover:bg-slate-200 dark:text-slate-900"
-                title="Writes all 6 registers for this board in one operation — all writes fire immediately, then verified together in a single pass."
+                title="Writes all 6 registers for this board in a single bit-packed frame (UI-F-69), optionally broadcast to all 4 channels (UI-F-71)."
               >
                 {activeSingleOp === "writeAll" ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : "Write"}
               </Button>
@@ -998,7 +1149,9 @@ export default function TimingConfig() {
                           }`}
                         >
                           <Checkbox checked={checked} onCheckedChange={() => toggleBulkBoard(nid)} />
-                          <span className={online ? "text-success" : "text-muted-foreground"}>#{nid}</span>
+                          <span className={`truncate ${online ? "text-success" : "text-muted-foreground"}`} title={boardLabelOf(nid)}>
+                            {boardLabelOf(nid)}
+                          </span>
                         </label>
                       );
                     })

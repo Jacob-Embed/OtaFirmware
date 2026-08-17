@@ -65,8 +65,11 @@ export default function Connect() {
         // currently chosen — otherwise picking "USB-CAN-FD Adapter" could
         // silently auto-select a CANalyst-II entry just because it happened
         // to come first in the list.
-        const matchesProtocol = (d: DetectedDevice) =>
-          protocol === "usb-can-fd" ? d.interface === "usbcanfd" : d.interface !== "usbcanfd";
+        const matchesProtocol = (d: DetectedDevice) => {
+          if (protocol === "usb-can-fd") return d.interface === "usbcanfd";
+          if (protocol === "usb-can-kvaser") return d.interface === "kvaser";
+          return d.interface !== "usbcanfd" && d.interface !== "kvaser";
+        };
         const okDevice = data.devices.find((d: DetectedDevice) => d.driver_ok && matchesProtocol(d));
         if (okDevice && !selectedDevice) {
           setSelectedDevice(okDevice);
@@ -98,16 +101,18 @@ export default function Connect() {
     // activeEndpoint stays set through that whole reconnect cycle and only
     // clears on a real, intentional disconnect, so it doesn't flicker.
     if (activeEndpoint) return;
-    if (protocol === "usb-can" || protocol === "usb-can-fd") scanDevices();
+    if (protocol === "usb-can" || protocol === "usb-can-fd" || protocol === "usb-can-kvaser") scanDevices();
   }, [protocol, activeEndpoint]);
 
   const handleConnect = async () => {
     setLoading(true);
-    if (protocol === "usb-can" || protocol === "usb-can-fd") {
+    if (protocol === "usb-can" || protocol === "usb-can-fd" || protocol === "usb-can-kvaser") {
       if (selectedDevice?.interface === "canalystii") {
         connect("", "", protocol, undefined, baudRate, "canalystii", canChannel);
       } else if (selectedDevice?.interface === "usbcanfd") {
         connect("", "", protocol, undefined, baudRate, "usbcanfd", canChannel);
+      } else if (selectedDevice?.interface === "kvaser") {
+        connect("", "", protocol, undefined, baudRate, "kvaser", canChannel);
       } else if (selectedDevice?.interface === "serial") {
         connect("", "", protocol, selectedDevice.port, baudRate, "serial");
       }
@@ -123,12 +128,18 @@ export default function Connect() {
   };
 
   const isUsbCanFd = protocol === "usb-can-fd";
-  const isUsbCan = protocol === "usb-can" || isUsbCanFd;
+  const isUsbCanKvaser = protocol === "usb-can-kvaser";
+  const isUsbCan = protocol === "usb-can" || isUsbCanFd || isUsbCanKvaser;
   // The device list is shared plumbing (one /serial/detect call finds
   // everything at once) but each protocol only ever shows ITS OWN hardware —
-  // picking "USB-CAN-FD Adapter" should never show a CANalyst-II row and
-  // vice versa, even though both come back in the same API response.
-  const visibleDevices = devices.filter(d => isUsbCanFd ? d.interface === "usbcanfd" : d.interface !== "usbcanfd");
+  // picking "USB-CAN-FD Adapter" should never show a CANalyst-II or Kvaser
+  // row and vice versa, even though all three come back in the same API
+  // response.
+  const visibleDevices = devices.filter(d => {
+    if (isUsbCanFd) return d.interface === "usbcanfd";
+    if (isUsbCanKvaser) return d.interface === "kvaser";
+    return d.interface !== "usbcanfd" && d.interface !== "kvaser";
+  });
   const hasDriverIssue = visibleDevices.some(d => !d.driver_ok);
 
   return (
@@ -153,6 +164,7 @@ export default function Connect() {
               <SelectContent>
                 <SelectItem value="usb-can">USB-CAN Adapter</SelectItem>
                 <SelectItem value="usb-can-fd">USB-CAN-FD Adapter</SelectItem>
+                <SelectItem value="usb-can-kvaser">Kvaser CAN Adapter</SelectItem>
               </SelectContent>
             </Select>
           </div>
@@ -219,7 +231,7 @@ export default function Connect() {
                 ) : (
                   <div className="p-3 rounded-lg border border-border/30 bg-muted/20 text-center">
                     <p className="text-[10px] text-muted-foreground">
-                      No devices found. Connect {isUsbCanFd ? "a USB-CAN-FD adapter" : "USB-CAN-B"} and click Refresh.
+                      No devices found. Connect {isUsbCanFd ? "a USB-CAN-FD adapter" : isUsbCanKvaser ? "a Kvaser adapter" : "USB-CAN-B"} and click Refresh.
                     </p>
                   </div>
                 )}
@@ -230,7 +242,10 @@ export default function Connect() {
                   <div className="flex items-start gap-2">
                     <AlertTriangle className="h-3.5 w-3.5 text-yellow-400 shrink-0 mt-0.5" />
                     <div className="text-[10px] text-muted-foreground">
-                      <span className="font-bold text-yellow-400">Driver needed.</span> Run <span className="font-mono">zadig-2.9.exe</span> on Desktop &gt; Options &gt; List All Devices &gt; Select device &gt; WinUSB &gt; Install Driver.
+                      <span className="font-bold text-yellow-400">Driver needed.</span>{" "}
+                      {isUsbCanKvaser
+                        ? "Install Kvaser's driver package (Kvaser Drivrar / CANlib SDK) from kvaser.com, then click Refresh."
+                        : <>Run <span className="font-mono">zadig-2.9.exe</span> on Desktop &gt; Options &gt; List All Devices &gt; Select device &gt; WinUSB &gt; Install Driver.</>}
                     </div>
                   </div>
                 </div>
@@ -299,7 +314,7 @@ export default function Connect() {
               </div>
               {connected && activeEndpoint && (
                 <span className="text-xs font-mono text-muted-foreground">
-                  {isUsbCan ? `${isUsbCanFd ? "USB-CAN-FD" : "USB-CAN"} CAN${canChannel+1} @ ${(baudRate/1000).toFixed(0)}k` : `${activeEndpoint.ip}:${activeEndpoint.port} (${protocol.toUpperCase()})`}
+                  {isUsbCan ? `${isUsbCanFd ? "USB-CAN-FD" : isUsbCanKvaser ? "Kvaser" : "USB-CAN"} CAN${canChannel+1} @ ${(baudRate/1000).toFixed(0)}k` : `${activeEndpoint.ip}:${activeEndpoint.port} (${protocol.toUpperCase()})`}
                 </span>
               )}
             </div>

@@ -1,7 +1,9 @@
 """Real USB-CAN adapter detection — Waveshare USB-CAN-B (CANalyst-II) via
-python-can, plus the whole Waveshare/ZLG USB-CAN-FD-family via ControlCANFD.dll
+python-can, the whole Waveshare/ZLG USB-CAN-FD-family via ControlCANFD.dll
 (see ota/zcanfd.py — probes every known device-type code on that driver, so a
-different model on the same family shows up without new code here).
+different model on the same family shows up without new code here), and any
+Kvaser-branded adapter (Leaf Light, USBcan Pro, ...) via python-can's kvaser
+backend (Kvaser's own CANlib, canlib32.dll).
 
 This is a separate physical layer from the Hermes MQTT fleet and from
 ota/serial_link.py's OTA board link: it's for the legacy Connect.tsx page,
@@ -27,6 +29,11 @@ log = logging.getLogger("ota.usb_can")
 
 WAVESHARE_VID = 0x04D8
 WAVESHARE_PID = 0x0053
+# Kvaser AB's registered USB Vendor ID — shared across their whole adapter
+# family (Leaf Light, Leaf Light v2, USBcan Pro, ...), each with its own PID,
+# so matching on VID alone (like the Waveshare-FD-family probe above) catches
+# any Kvaser-branded adapter without needing to enumerate every model's PID.
+KVASER_VID = 0x0BFD
 
 
 class CanDeviceInfo(TypedDict):
@@ -88,6 +95,50 @@ def detect_devices() -> List[CanDeviceInfo]:
     except Exception as e:
         log.info("USB-CAN-FD-family detection unavailable: %s", e)
 
+    devices.extend(_detect_kvaser())
+    return devices
+
+
+def _detect_kvaser() -> List[CanDeviceInfo]:
+    """pyusb only confirms a Kvaser-branded device is physically present —
+    actually talking to it needs Kvaser's own CANlib (canlib32.dll), which
+    python-can's kvaser backend loads internally with no simple public
+    "is the driver installed" query exposed. Same approach as zcanfd.probe()
+    for the Waveshare-FD family: actually open channel 0 (then immediately
+    close it) as the real test, since that's more robust across python-can
+    versions than reaching into its internal CANlib bindings. If that isn't
+    possible (driver not installed), still list the device (driver_ok=False,
+    like the Waveshare "No Driver" case) so the operator knows it was seen
+    but isn't usable yet. Assumes 1 channel — correct for Kvaser's common
+    single-channel adapters (e.g. Leaf Light); a multi-channel Kvaser device
+    would need real channel enumeration added here."""
+    devices: List[CanDeviceInfo] = []
+    try:
+        import usb.core
+        if usb.core.find(idVendor=KVASER_VID) is None:
+            return devices
+    except Exception as e:
+        log.info("pyusb Kvaser detection unavailable: %s", e)
+        return devices
+
+    driver_ok = False
+    try:
+        import can
+        probe_bus = can.Bus(interface="kvaser", channel=0, bitrate=500000)
+        probe_bus.shutdown()
+        driver_ok = True
+    except Exception as e:
+        log.info("Kvaser CANlib not available (driver likely not installed): %s", e)
+
+    devices.append({
+        "type": "usb-can-kvaser",
+        "port": "USB:Kvaser0",
+        "description": "Kvaser CAN Adapter, channel 0" + ("" if driver_ok else " (CANlib driver not found)"),
+        "manufacturer": "Kvaser",
+        "interface": "kvaser",
+        "driver_ok": driver_ok,
+        "channel": 0,
+    })
     return devices
 
 

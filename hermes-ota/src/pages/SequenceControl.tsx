@@ -21,6 +21,7 @@ import { toast } from "sonner";
 import { useTcpStream } from "@/hooks/useTcpStream";
 import { formatEndpoint } from "@/contexts/TcpContext";
 import { CHANNELS, channelLabelOf, useSequence } from "@/contexts/SequenceContext";
+import { useBoards } from "@/contexts/BoardContext";
 
 /**
  * Sequence Control Screen
@@ -32,7 +33,7 @@ import { CHANNELS, channelLabelOf, useSequence } from "@/contexts/SequenceContex
  * navigation away and could silently lose events to the shared feed buffer
  * being drained by nobody while unmounted.
  *
- *   Fleet Command panel  : channel select (J11/J12/J5/J7/All),
+ *   Fleet Command panel  : channel select (J11/J12/J9/J10/All),
  *                          scope (All / Online / Running / Selected NodeIDs),
  *                          Start All / Stop All with confirmation,
  *                          live event feed (last 200 events across all boards).
@@ -51,6 +52,17 @@ export default function SequenceControl() {
     fleetIds, discoveredIds, onlineIds, manualIds, fleetText, setFleetText,
     boards, events, getChannelState, sendStart, sendStop, readRegisters, clearFault, clearEvents,
   } = useSequence();
+  const { getConfig } = useBoards();
+  // Shows the operator-assigned Board Configuration name instead of the raw
+  // NodeID wherever a board is picked from, falling back to "#N" for boards
+  // that haven't been given a custom name.
+  const boardLabelOf = useCallback(
+    (nid: number) => {
+      const name = getConfig(`Node ${nid}`).boardName;
+      return name || `#${nid}`;
+    },
+    [getConfig],
+  );
 
   const isConnected = useMemo(
     () =>
@@ -361,7 +373,7 @@ export default function SequenceControl() {
                     return (
                       <SelectItem key={nid} value={String(nid)}>
                         <span className={online ? "text-success" : manual ? "text-amber-600" : "text-muted-foreground"}>
-                          {online ? "● " : manual ? "? " : "○ "}#{nid}
+                          {online ? "● " : manual ? "? " : "○ "}{boardLabelOf(nid)}
                         </span>
                       </SelectItem>
                     );

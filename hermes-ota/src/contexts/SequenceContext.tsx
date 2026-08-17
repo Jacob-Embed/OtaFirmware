@@ -64,8 +64,8 @@ const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 export const CHANNELS: { id: number; label: string }[] = [
   { id: 0, label: "J11" },
   { id: 1, label: "J12" },
-  { id: 2, label: "J5" },
-  { id: 3, label: "J7" },
+  { id: 2, label: "J9" },
+  { id: 3, label: "J10" },
 ];
 
 export function channelLabelOf(ch: number): string {

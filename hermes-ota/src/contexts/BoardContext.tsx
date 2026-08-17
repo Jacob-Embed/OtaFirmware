@@ -79,6 +79,15 @@ export interface BoardConfig {
   inputNames: string[];
   timerPresets: TimerPreset[];
   inputRules: InputRule[];
+  // SRS Rev 3.0 UI-F-67/68 — last-known configured heartbeat period (ms) for
+  // this board's 0x280+N input-status frame, and an optional per-board
+  // override of the offline-detection threshold. Both undefined until the
+  // operator actually reads/raises them on the Board Detail screen; the
+  // threshold override exists because raising a board's heartbeat period
+  // above the (otherwise fleet-wide) ONLINE_WINDOW_MS would make this board
+  // get marked OFFLINE even while healthy.
+  heartbeatPeriodMs?: number;
+  offlineThresholdMsOverride?: number;
 }
 
 interface BoardContextType {
@@ -145,8 +154,7 @@ const INPUT_RX_MAX  = 0x2E4;     // 0x280+100
 // as a real "board offline" event. 3s still catches a genuinely dead board
 // quickly, just without alarming on a recovery blip. Revert to 800 if this
 // needs to match the spec value exactly.
-const ONLINE_WINDOW_MS = 3000;
-const STALE_PRUNE_MS = 10_000;   // drop a Node-derived board entirely after this long silent — clears one-off phantoms
+export const ONLINE_WINDOW_MS = 3000;
 // Was 500 — with the 30s log-interval throttling already cutting down entry
 // volume a lot, older entries were still getting silently evicted (FIFO)
 // well before a normal work session ended, reading as "logs disappearing."
@@ -198,7 +206,6 @@ export function BoardProvider({ children }: { children: ReactNode }) {
   const boardsRef = useRef(boards); boardsRef.current = boards;
   const sendRef = useRef(sendMessage); sendRef.current = sendMessage;
   const configsRef = useRef(configs); configsRef.current = configs;
-  const selectedBoardIdRef = useRef(selectedBoardId); selectedBoardIdRef.current = selectedBoardId;
   const connected = !!activeEndpoint && (status.includes("Streaming") || status.includes("BRIDGE_CONNECTED") || status.includes("ACTIVE"));
   // Exact moment (ms epoch, computed from the board's OWN last_heartbeat —
   // not wall-clock "now" when some poll tick happens to notice it) that each
@@ -299,10 +306,19 @@ export function BoardProvider({ children }: { children: ReactNode }) {
           setConfigs(prev => {
             const merged = { ...prev };
             for (const [boardId, cfg] of Object.entries(data) as [string, any][]) {
+              const existing = prev[boardId];
+              const incomingName: string = cfg.board_name ?? cfg.boardName ?? "";
+              const incomingOutputs: string[] = cfg.output_names ?? cfg.outputNames ?? Array(15).fill("");
+              const incomingInputs: string[] = cfg.input_names ?? cfg.inputNames ?? Array(4).fill("");
+              // The backend sync is fire-and-forget best-effort (see
+              // syncConfigToBackend) — if it never landed (or landed before a
+              // later local edit), this fetch would otherwise blindly stomp a
+              // real local name/labels back to blank on every login. Prefer
+              // whichever side actually has something for each field.
               merged[boardId] = {
-                boardName: cfg.board_name ?? cfg.boardName ?? "",
-                outputNames: cfg.output_names ?? cfg.outputNames ?? Array(15).fill(""),
-                inputNames: cfg.input_names ?? cfg.inputNames ?? Array(4).fill(""),
+                boardName: incomingName || existing?.boardName || "",
+                outputNames: incomingOutputs.some(Boolean) ? incomingOutputs : (existing?.outputNames ?? incomingOutputs),
+                inputNames: incomingInputs.some(Boolean) ? incomingInputs : (existing?.inputNames ?? incomingInputs),
                 timerPresets: (cfg.timerPresets || []).map((t: any) => ({
                   id: t.id, name: t.name, enabled: t.enabled ?? true,
                   outputs: (t.outputs || []).map((o: any) => ({
@@ -534,12 +550,10 @@ export function BoardProvider({ children }: { children: ReactNode }) {
 
   // Per-node online/offline timeout (SRS UI-F-09, ONLINE_WINDOW_MS) — keeps a
   // node that's gone quiet reflected as offline everywhere, not just on the
-  // page that happens to be open when the last frame arrived. Also prunes a
-  // Node-derived board entirely once it's been silent for STALE_PRUNE_MS —
-  // this context is a top-level provider that's always mounted, so a one-off
-  // stray/echoed frame (seen once, never again) would otherwise leave a
-  // permanent phantom "offline" entry that no other page (whose discovery
-  // state only accumulates while that page happens to be open) ever shows.
+  // page that happens to be open when the last frame arrived. A board once
+  // discovered is never removed from the fleet list just because its
+  // heartbeat stopped — per explicit operator request, a scanned board stays
+  // visible (as offline) rather than disappearing after a silence window.
   useEffect(() => {
     if (!activeEndpoint || activeEndpoint.protocol === "mqtt") return;
     const id = setInterval(() => {
@@ -550,20 +564,20 @@ export function BoardProvider({ children }: { children: ReactNode }) {
         for (const b of prev) {
           if (!b.id.startsWith("Node ")) { next.push(b); continue; }
           const silentMs = now - b.last_heartbeat * 1000;
-          if (silentMs > STALE_PRUNE_MS) {
-            changed = true;
-            setRunningTimers(rt => { const n = { ...rt }; delete n[b.id]; return n; });
-            if (selectedBoardIdRef.current === b.id) setSelectedBoardId(null);
-            continue; // pruned — not pushed to next
-          }
-          if (b.status === "online" && silentMs > ONLINE_WINDOW_MS) {
+          // SRS Rev 3.0 UI-F-68: a board's heartbeat period is configurable
+          // per-board (see BoardControl.tsx), so the fleet-wide
+          // ONLINE_WINDOW_MS is only safe for boards left at the firmware
+          // default — a board deliberately raised above it needs its own
+          // longer threshold or it gets marked offline while still healthy.
+          const effectiveWindowMs = configsRef.current[b.id]?.offlineThresholdMsOverride ?? ONLINE_WINDOW_MS;
+          if (b.status === "online" && silentMs > effectiveWindowMs) {
             changed = true;
             setRunningTimers(rt => { const n = { ...rt }; delete n[b.id]; return n; });
             addLog(b.id, "output", 0, false, "Node offline");
             // The threshold was actually crossed at last_heartbeat + window —
             // record that exact instant, not "now" (this tick can land up to
             // one poll interval after the real crossing).
-            offlineSinceRef.current[b.id] = b.last_heartbeat * 1000 + ONLINE_WINDOW_MS;
+            offlineSinceRef.current[b.id] = b.last_heartbeat * 1000 + effectiveWindowMs;
             // Outputs are physically latched on the board — they don't reset
             // just because we stopped hearing its heartbeat. Only inputs
             // (live readings) become unknown/LOW when offline.

@@ -66,20 +66,25 @@ def verify_password(password: str, password_hash: str) -> bool:
 
 
 def create_access_token(user_id: int, username: str, role: str = "operator") -> str:
-    now = time.time()
+    # No "exp" claim on purpose — this is a single-PC operator tool, not a
+    # multi-tenant web app, and forcing periodic re-logins buys no real
+    # security here. The app must never depend on a token expiring; logging
+    # out (or a role change) is what actually invalidates access.
     payload = {
         "sub": str(user_id),
         "username": username,
         "role": role,
-        "iat": now,
-        "exp": now + _SETTINGS.jwt_expires_days * 86400,
+        "iat": time.time(),
     }
     return jwt.encode(payload, _SETTINGS.jwt_secret, algorithm=_JWT_ALGO)
 
 
 def decode_token(token: str) -> Optional[Dict[str, Any]]:
     try:
-        payload = jwt.decode(token, _SETTINGS.jwt_secret, algorithms=[_JWT_ALGO])
+        # No "exp" claim is ever issued (see create_access_token), so there's
+        # nothing to verify — explicit here so this never silently starts
+        # rejecting tokens if a future PyJWT version changes its default.
+        payload = jwt.decode(token, _SETTINGS.jwt_secret, algorithms=[_JWT_ALGO], options={"verify_exp": False})
     except jwt.PyJWTError:
         return None
     return {"id": int(payload["sub"]), "username": payload["username"], "role": payload.get("role", "operator")}

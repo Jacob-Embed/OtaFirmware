@@ -201,16 +201,15 @@ interface HermesContextValue {
 
 const HermesContext = createContext<HermesContextValue | null>(null);
 
+// Deliberately NEVER restored from localStorage — apiBase/wsUrl are always
+// derived fresh from window.location (see src/lib/backend.ts) so every API/WS
+// call goes to whatever host actually served this page. Nothing in the app
+// legitimately sets these to anything else; a value persisted here would
+// only ever be a stale leftover from an earlier session accessed via a
+// different host/port (e.g. a LAN IP), silently breaking calls that read it
+// (like signup's "Failed to fetch") while calls using the fresh API_BASE
+// constant kept working — hard to diagnose since it looked half-broken.
 function loadConfig(): HermesConfig {
-  try {
-    const raw = localStorage.getItem(LS_KEY);
-    if (raw) {
-      const parsed = JSON.parse(raw);
-      if (parsed?.apiBase && parsed?.wsUrl) return parsed;
-    }
-  } catch {
-    /* ignore */
-  }
   return { apiBase: DEFAULT_API_BASE, wsUrl: DEFAULT_WS };
 }
 

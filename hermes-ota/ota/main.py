@@ -1370,6 +1370,20 @@ async def _run_hardware_can_bridge(ws: WebSocket, iface: str, cfg: dict) -> None
             await ws.send_json({"error": f"Failed to open USB-CAN-B: {e}"})
             return
         await ws.send_json({"status": "SERIAL_CONNECTED", "message": f"USB-CAN-B CAN{channel + 1} @ {bitrate} bps"})
+    elif iface == "kvaser":
+        channel = int(cfg.get("channel", 0))
+        bitrate = int(cfg.get("bitrate", 500000))
+        await ws.send_json({"status": f"Opening Kvaser channel {channel} at {bitrate} bps..."})
+        try:
+            import can
+            # Same python-can Bus API as canalystii above — the generic
+            # `bus is not None` recv/send loops below already handle it with
+            # no further changes needed.
+            bus = can.Bus(interface="kvaser", channel=channel, bitrate=bitrate)
+        except Exception as e:
+            await ws.send_json({"error": f"Failed to open Kvaser adapter: {e}"})
+            return
+        await ws.send_json({"status": "SERIAL_CONNECTED", "message": f"Kvaser channel {channel} @ {bitrate} bps"})
     elif iface == "usbcanfd":
         channel = int(cfg.get("channel", 0))
         bitrate = int(cfg.get("bitrate", 500000))
@@ -1556,7 +1570,7 @@ async def ws_bus(ws: WebSocket, token: Optional[str] = Query(None)):
             log.info("bus bridge config: %s", first[:120])
 
         iface = cfg.get("interface", "mqtt")
-        if iface in ("canalystii", "serial", "usbcanfd"):
+        if iface in ("canalystii", "serial", "usbcanfd", "kvaser"):
             await _run_hardware_can_bridge(ws, iface, cfg)
             return
 

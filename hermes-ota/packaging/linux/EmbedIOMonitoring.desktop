@@ -1,0 +1,10 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Embed IO Monitoring
+Comment=Start Embed I/O Monitoring and open the dashboard
+Exec=/home/kunal/EmbedIOMonitoring/open-app.sh
+Icon=/home/kunal/EmbedIOMonitoring/logo.jpg
+Terminal=false
+StartupNotify=true
+Categories=Utility;Industrial;

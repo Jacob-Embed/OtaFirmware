@@ -6,7 +6,11 @@ import { Switch } from "@/components/ui/switch";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Cpu, Play, RefreshCw, Square } from "lucide-react";
-import { useBoards } from "@/contexts/BoardContext";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import { AlertTriangle } from "lucide-react";
+import { toast } from "sonner";
+import { useBoards, ONLINE_WINDOW_MS } from "@/contexts/BoardContext";
 import { useTcpStream } from "@/hooks/useTcpStream";
 
 /**
@@ -21,16 +25,34 @@ import { useTcpStream } from "@/hooks/useTcpStream";
 const CAN_TX_BASE = 0x200; // host → board
 const CAN_RX_BASE = 0x180; // board → host
 const CMD_WRITE = 0x01;
+const CMD_READ_REQUEST = 0x02;
 const CMD_READ_RESPONSE = 0x03;
 const CMD_EVENT = 0x04;
 const REG_SEQ_CMD = 0x01;
 const REG_FLAG = 0x02;
 
+// SRS Rev 3.0 UI-F-67 — per-board heartbeat period, a "system register" on
+// the same 0x200+N/0x180+N frame, distinguished from the 4 real sequencer
+// channels by the channel byte sentinel 0xFF (a value the per-channel logic
+// always rejected before this existed).
+const SYS_CHANNEL_ID = 0xff;
+const SYS_REG_HEARTBEAT_PERIOD_MS = 1;
+const HEARTBEAT_MIN_MS = 50;
+const HEARTBEAT_MAX_MS = 60_000;
+const HEARTBEAT_DEFAULT_MS = 400;
+
+function buildSysRegFrame(nodeId: number, reg: number, cmd: number, value: number): string {
+  const id = (CAN_TX_BASE + nodeId).toString(16).toUpperCase().padStart(3, "0");
+  const bytes = [SYS_CHANNEL_ID, reg & 0xff, cmd & 0xff, (value >> 8) & 0xff, value & 0xff, 0x00, 0x00, 0x00];
+  const data = bytes.map((b) => b.toString(16).toUpperCase().padStart(2, "0")).join("");
+  return `${id}#${data}\n`;
+}
+
 const CHANNELS: { id: number; label: string }[] = [
   { id: 0, label: "J11" },
   { id: 1, label: "J12" },
-  { id: 2, label: "J5" },
-  { id: 3, label: "J7" },
+  { id: 2, label: "J9" },
+  { id: 3, label: "J10" },
 ];
 
 interface ChannelState {
@@ -59,7 +81,7 @@ function nodeIdOf(boardId: string): number | null {
 export default function BoardControl() {
   const {
     boards, selectedBoardId, selectBoard, toggleOutput, writeOutputs, refreshBoards,
-    connected, isDemo, getConfig, logs,
+    connected, isDemo, getConfig, updateConfig, logs,
   } = useBoards();
   const { feed, sendMessage } = useTcpStream();
 
@@ -80,10 +102,26 @@ export default function BoardControl() {
     lastProcessedTsRef.current = 0;
   }, [selectedBoardId]);
 
+  // ── Heartbeat Period (UI-F-67) — read/write on the SYS_CHANNEL_ID/
+  // SYS_REG_HEARTBEAT_PERIOD_MS system register, same board this page has
+  // selected. Kept separate from `channels` since it's board-wide, not
+  // per-channel, and only ever arrives via READ_RESPONSE (the board never
+  // pushes an unsolicited EVENT for it).
+  const [heartbeatPeriodMs, setHeartbeatPeriodMs] = useState<number | null>(null);
+  const [heartbeatInput, setHeartbeatInput] = useState("");
+  const [heartbeatBusy, setHeartbeatBusy] = useState<"read" | "write" | null>(null);
+  const lastHeartbeatRespTsRef = useRef(0);
+
+  useEffect(() => {
+    setHeartbeatPeriodMs(null);
+    setHeartbeatInput("");
+  }, [selectedBoardId]);
+
   useEffect(() => {
     if (nodeId === null || feed.length === 0) return;
     let maxTs = lastProcessedTsRef.current;
     const updates: { ch: number; reg: number; value: number }[] = [];
+    let heartbeatValue: number | null = null;
 
     for (const f of feed) {
       if (f.type !== "rx") continue;
@@ -108,10 +146,22 @@ export default function BoardControl() {
         if (dataBytes.length < 5) continue;
         const cmd = dataBytes[2];
         if (cmd !== CMD_EVENT && cmd !== CMD_READ_RESPONSE) continue;
+        if (dataBytes[0] === SYS_CHANNEL_ID && dataBytes[1] === SYS_REG_HEARTBEAT_PERIOD_MS && cmd === CMD_READ_RESPONSE) {
+          heartbeatValue = (dataBytes[3] << 8) | dataBytes[4];
+          lastHeartbeatRespTsRef.current = Date.now();
+          continue;
+        }
         if (cmd === CMD_EVENT) updates.push({ ch: dataBytes[0], reg: dataBytes[1], value: (dataBytes[3] << 8) | dataBytes[4] });
       }
     }
     lastProcessedTsRef.current = maxTs;
+
+    if (heartbeatValue !== null) {
+      setHeartbeatPeriodMs(heartbeatValue);
+      setHeartbeatInput(String(heartbeatValue));
+      if (board) updateConfig(board.id, { heartbeatPeriodMs: heartbeatValue });
+    }
+
     if (updates.length === 0) return;
 
     setChannels((prev) => {
@@ -153,6 +203,68 @@ export default function BoardControl() {
   const sendStart = () => { if (nodeId !== null) sendMessage(buildSeqFrame(nodeId, ctrlChannel, 1)); };
   const sendStop = () => { if (nodeId !== null) sendMessage(buildSeqFrame(nodeId, ctrlChannel, 0)); };
 
+  // ── Heartbeat Period (UI-F-67, UI-F-68) ───────────────────────────────
+  // The offline-detection threshold this board is actually being judged
+  // against right now — either its own per-board override (set below) or
+  // the fleet-wide default.
+  const effectiveOfflineThresholdMs = cfg?.offlineThresholdMsOverride ?? ONLINE_WINDOW_MS;
+
+  const onReadHeartbeat = async () => {
+    if (nodeId === null || board === null) return;
+    setHeartbeatBusy("read");
+    try {
+      await sendMessage(buildSysRegFrame(nodeId, SYS_REG_HEARTBEAT_PERIOD_MS, CMD_READ_REQUEST, 0));
+      const startTs = Date.now();
+      await new Promise((r) => setTimeout(r, 400));
+      if (lastHeartbeatRespTsRef.current < startTs) {
+        toast.error("No response reading heartbeat period — retry?");
+      }
+    } finally {
+      setHeartbeatBusy(null);
+    }
+  };
+
+  const onWriteHeartbeat = async () => {
+    if (nodeId === null || board === null) return;
+    const value = parseInt(heartbeatInput, 10);
+    if (!Number.isFinite(value) || value < HEARTBEAT_MIN_MS || value > HEARTBEAT_MAX_MS) {
+      toast.error("Invalid heartbeat period", {
+        description: `Must be ${HEARTBEAT_MIN_MS}–${HEARTBEAT_MAX_MS} ms`,
+      });
+      return;
+    }
+    setHeartbeatBusy("write");
+    try {
+      await sendMessage(buildSysRegFrame(nodeId, SYS_REG_HEARTBEAT_PERIOD_MS, CMD_WRITE, value));
+      toast.success(`Heartbeat period set to ${value} ms`, {
+        description: "Saved to the board's flash — survives reboot.",
+      });
+      // UI-F-68: raising the heartbeat period above the offline-detection
+      // threshold risks this board being marked OFFLINE while still
+      // healthy — offer to raise the threshold to a safe margin.
+      if (value > effectiveOfflineThresholdMs) {
+        const recommended = value * 2;
+        toast.warning(
+          `Heartbeat period (${value} ms) exceeds the offline-detection threshold (${effectiveOfflineThresholdMs} ms)`,
+          {
+            description: `Node risks being marked OFFLINE incorrectly. Recommended threshold: ${recommended} ms — use "Raise threshold" below.`,
+          },
+        );
+      }
+      await new Promise((r) => setTimeout(r, 400));
+      await sendMessage(buildSysRegFrame(nodeId, SYS_REG_HEARTBEAT_PERIOD_MS, CMD_READ_REQUEST, 0));
+    } finally {
+      setHeartbeatBusy(null);
+    }
+  };
+
+  const onRaiseOfflineThreshold = () => {
+    if (board === null || heartbeatPeriodMs === null) return;
+    const recommended = Math.max(heartbeatPeriodMs * 2, effectiveOfflineThresholdMs);
+    updateConfig(board.id, { offlineThresholdMsOverride: recommended });
+    toast.success(`Offline-detection threshold for this board raised to ${recommended} ms`);
+  };
+
   const boardEvents = board ? logs.filter((l) => l.boardId === board.id).slice(-30).reverse() : [];
   const onlineBoards = boards.filter((b) => b.status === "online").length;
 
@@ -172,7 +284,7 @@ export default function BoardControl() {
           )}
           <Badge variant="outline" className={`text-[10px] font-mono ${connected ? "border-success/30 text-success bg-success/5" : isDemo ? "border-orange-600/30 text-orange-600 bg-orange-500/5" : "border-destructive/30 text-destructive bg-destructive/5"}`}>
             <span className={`inline-block h-1.5 w-1.5 rounded-full mr-1.5 ${connected ? "bg-success animate-pulse" : "bg-orange-500"}`} />
-            {connected ? `${onlineBoards}/${boards.length} Online` : isDemo ? `${onlineBoards} Simulated` : "Backend Offline"}
+            {connected ? `${onlineBoards}/${boards.length} Online` : isDemo ? `${onlineBoards} Simulated` : "Offline"}
           </Badge>
           <Button variant="outline" size="sm" className="h-8" onClick={refreshBoards}>
             <RefreshCw className="mr-2 h-3.5 w-3.5" /> Refresh
@@ -227,6 +339,7 @@ export default function BoardControl() {
                           <TableRow>
                             <TableHead>Channel</TableHead>
                             <TableHead>State</TableHead>
+                            <TableHead>DO1/DO2/DO3</TableHead>
                             <TableHead>Running</TableHead>
                           </TableRow>
                         </TableHeader>
@@ -234,6 +347,10 @@ export default function BoardControl() {
                           {CHANNELS.map((ch) => {
                             const cs = channels.get(ch.id) ?? blankChannel();
                             const elapsed = cs.running && cs.startedAt ? Math.floor((Date.now() - cs.startedAt) / 1000) : null;
+                            const doDotColor =
+                              cs.state === "RUNNING" ? "bg-blue-500" :
+                              cs.state === "YB Fault" ? "bg-amber-500" :
+                              cs.state === "Mid-Abort" ? "bg-destructive" : "bg-muted-foreground/30";
                             return (
                               <TableRow key={ch.id}>
                                 <TableCell className="font-mono font-semibold">{ch.label}</TableCell>
@@ -245,6 +362,16 @@ export default function BoardControl() {
                                   }>
                                     {cs.state}
                                   </span>
+                                </TableCell>
+                                <TableCell>
+                                  <div
+                                    className="flex items-center gap-1.5"
+                                    title="Suction / Cutter / Needle outputs for this channel. The CAN protocol doesn't expose live per-output telemetry, so these 3 reflect the channel's overall run state together, not each output individually."
+                                  >
+                                    <span className={`h-2 w-2 rounded-full ${doDotColor}`} />
+                                    <span className={`h-2 w-2 rounded-full ${doDotColor}`} />
+                                    <span className={`h-2 w-2 rounded-full ${doDotColor}`} />
+                                  </div>
                                 </TableCell>
                                 <TableCell className="font-mono text-xs text-muted-foreground">
                                   {elapsed !== null ? `${elapsed}s` : "—"}
@@ -355,6 +482,69 @@ export default function BoardControl() {
                             </p>
                           );
                         })()}
+                      </>
+                    )}
+                  </CardContent>
+                </Card>
+
+                <Card>
+                  <CardHeader className="pb-3"><CardTitle className="text-base">Heartbeat Period</CardTitle></CardHeader>
+                  <CardContent className="space-y-3">
+                    {nodeId === null ? (
+                      <p className="text-xs text-muted-foreground">Not a real CAN node — no heartbeat period to configure.</p>
+                    ) : (
+                      <>
+                        <p className="text-xs text-muted-foreground">
+                          Interval between this board's input-status frames (0x280+N). Runtime-configurable
+                          per board (firmware default {HEARTBEAT_DEFAULT_MS} ms) — a written value is saved
+                          to the board's flash and survives reboot.
+                        </p>
+                        <div className="flex items-end gap-3 flex-wrap">
+                          <div>
+                            <Label className="text-[10px] text-muted-foreground mb-1 block">Current period</Label>
+                            <p className="h-8 flex items-center text-sm font-mono">
+                              {heartbeatPeriodMs !== null ? `${heartbeatPeriodMs} ms` : "—"}
+                            </p>
+                          </div>
+                          <Button size="sm" variant="outline" onClick={onReadHeartbeat} disabled={heartbeatBusy !== null}>
+                            {heartbeatBusy === "read" ? "Reading…" : "Read"}
+                          </Button>
+                        </div>
+                        <div className="flex items-end gap-3 flex-wrap">
+                          <div>
+                            <Label className="text-[10px] text-muted-foreground mb-1 block">
+                              New period ({HEARTBEAT_MIN_MS}–{HEARTBEAT_MAX_MS} ms)
+                            </Label>
+                            <Input
+                              type="number"
+                              min={HEARTBEAT_MIN_MS}
+                              max={HEARTBEAT_MAX_MS}
+                              value={heartbeatInput}
+                              onChange={(e) => setHeartbeatInput(e.target.value)}
+                              className="h-8 w-32 text-xs font-mono"
+                            />
+                          </div>
+                          <Button
+                            size="sm"
+                            className="bg-slate-900 hover:bg-slate-800 text-white dark:bg-slate-100 dark:hover:bg-slate-200 dark:text-slate-900"
+                            onClick={onWriteHeartbeat}
+                            disabled={heartbeatBusy !== null}
+                          >
+                            {heartbeatBusy === "write" ? "Writing…" : "Write"}
+                          </Button>
+                        </div>
+                        {heartbeatPeriodMs !== null && heartbeatPeriodMs > effectiveOfflineThresholdMs && (
+                          <div className="rounded border border-amber-600/40 bg-amber-500/5 px-3 py-2 text-[11px] text-amber-700 flex items-center gap-2 flex-wrap">
+                            <AlertTriangle className="h-3 w-3 shrink-0" />
+                            <span>
+                              This board's heartbeat period ({heartbeatPeriodMs} ms) exceeds its offline-detection
+                              threshold ({effectiveOfflineThresholdMs} ms) — it risks being marked OFFLINE while still healthy.
+                            </span>
+                            <Button size="sm" variant="outline" className="h-6 text-[10px] ml-auto" onClick={onRaiseOfflineThreshold}>
+                              Raise threshold to {Math.max(heartbeatPeriodMs * 2, effectiveOfflineThresholdMs)} ms
+                            </Button>
+                          </div>
+                        )}
                       </>
                     )}
                   </CardContent>

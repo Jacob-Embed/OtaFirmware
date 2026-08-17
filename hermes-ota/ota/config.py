@@ -79,7 +79,6 @@ class Settings(BaseSettings):
     # ── Auth — JWT signing secret. Dev default is fine on localhost (same
     # posture as broker_allow_anonymous below); set HERMES_JWT_SECRET in prod.
     jwt_secret: str = "dev-insecure-secret-change-me"
-    jwt_expires_days: int = 5
 
     # ── Email (signup OTP verification) — Gmail SMTP by default. HERMES_SMTP_USER
     # is the sending Gmail address; HERMES_SMTP_PASSWORD must be a Gmail "App

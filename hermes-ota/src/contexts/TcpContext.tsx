@@ -36,10 +36,14 @@ export interface DetectedDevice {
 // Human-readable connection label — a canalystii endpoint has no comPort
 // (it's addressed by channel index, not a serial port), so that field must
 // not be used here.
+const USB_CAN_PROTOCOLS = ["usb-can", "usb-can-fd", "usb-can-kvaser"];
+
 export function formatEndpoint(endpoint: ActiveEndpoint | null): string {
   if (!endpoint) return "";
-  if (endpoint.protocol !== "usb-can" && endpoint.protocol !== "usb-can-fd") return `${endpoint.ip}:${endpoint.port}`;
-  if (endpoint.canInterface === "canalystii" || endpoint.canInterface === "usbcanfd") return `CAN${(endpoint.channel ?? 0) + 1} @ ${endpoint.baudRate || 500000}bps`;
+  if (!USB_CAN_PROTOCOLS.includes(endpoint.protocol)) return `${endpoint.ip}:${endpoint.port}`;
+  if (endpoint.canInterface === "canalystii" || endpoint.canInterface === "usbcanfd" || endpoint.canInterface === "kvaser") {
+    return `CAN${(endpoint.channel ?? 0) + 1} @ ${endpoint.baudRate || 500000}bps`;
+  }
   return endpoint.comPort || "USB-CAN";
 }
 
@@ -186,7 +190,7 @@ export const TcpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       window.localStorage.setItem(ENDPOINT_STORAGE_KEY, JSON.stringify(endpoint));
     } catch {}
 
-    const isSerial = protocol === "usb-can" || protocol === "usb-can-fd";
+    const isSerial = USB_CAN_PROTOCOLS.includes(protocol);
 
     if (isTauri && !isSerial) {
       setStatus(`Connecting (${protocol.toUpperCase()} Native)...`);
@@ -263,7 +267,9 @@ export const TcpProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             ? { interface: "canalystii", channel: channel ?? 0, bitrate: baudRate || 500000 }
             : canInterface === "usbcanfd"
               ? { interface: "usbcanfd", channel: channel ?? 0, bitrate: baudRate || 500000 }
-              : { interface: "serial", com_port: comPort, baud_rate: baudRate || 115200 }
+              : canInterface === "kvaser"
+                ? { interface: "kvaser", channel: channel ?? 0, bitrate: baudRate || 500000 }
+                : { interface: "serial", com_port: comPort, baud_rate: baudRate || 115200 }
           : {
               interface: "mqtt",
               broker_host: ip || "localhost",

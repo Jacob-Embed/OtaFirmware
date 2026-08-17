@@ -51,6 +51,12 @@ const CMD_ASSIGN_NAK = 0xa8;
 const CMD_FACTORY_RESET = 0xa9;
 const CMD_RESET_ACK = 0xaa;
 const CMD_RESET_NAK = 0xab;
+// SRS Rev 3.0 UI-F-72/73 — mirror image of DISCOVER: answered only by
+// already-provisioned boards (Discover is answered only by unprovisioned
+// ones), so a combined Scan Bus can report a real fleet device count that
+// doesn't depend on any board's configured heartbeat period.
+const CMD_PING = 0xac;
+const CMD_PING_RESP = 0xad;
 
 // Reused from the sequencer channel for the Verify step (SRS §9.1/§9.2).
 const CAN_TX_BASE = 0x200; // 0x200+N — host → board
@@ -148,6 +154,38 @@ export default function Provisioning() {
   const uidInputRef = useRef(uidInput);
   useEffect(() => { uidInputRef.current = uidInput; }, [uidInput]);
   const effectiveUid = hexToBytes(uidInput).length === 4 ? uidInput.replace(/[^0-9a-fA-F]/g, "").toUpperCase() : null;
+
+  // ── Scan Bus: Ping (provisioned) + Discover (unprovisioned) ──────────
+  // SRS Rev 3.0 UI-F-72/73 — a real fleet device count independent of any
+  // board's configured heartbeat period (see BoardControl.tsx's Heartbeat
+  // Period control): passively counting 0x280+N alone would miss a board
+  // whose period was raised above the passive-listen window.
+  const [pingedNodeIds, setPingedNodeIds] = useState<Set<number>>(new Set());
+  const pingedNodeIdsRef = useRef(pingedNodeIds);
+  useEffect(() => { pingedNodeIdsRef.current = pingedNodeIds; }, [pingedNodeIds]);
+  const [scanningBus, setScanningBus] = useState(false);
+  const [scanBusResult, setScanBusResult] = useState<{ provisioned: number; unprovisioned: number } | null>(null);
+
+  const runScanBus = useCallback(async () => {
+    if (!isConnected) { toast.error("Connect to the CAN bus first (Connect page)"); return; }
+    setScanningBus(true);
+    setPingedNodeIds(new Set());
+    setDiscoveredUids(new Map());
+    setUidInput("");
+    setScanBusResult(null);
+    addProvLog("Scan Bus started — Ping + Discover, 3 rounds, 1 s listen each (UI-F-72/73)");
+    for (let round = 1; round <= 3; round++) {
+      const nonce = Math.floor(Math.random() * 256);
+      await sendMessage(buildFrame(PROV_CMD_ID, [CMD_PING, nonce]));
+      await sendMessage(buildFrame(PROV_CMD_ID, [CMD_DISCOVER, nonce]));
+      await new Promise((r) => setTimeout(r, 1000));
+    }
+    setScanningBus(false);
+    const provisioned = pingedNodeIdsRef.current.size;
+    const unprovisioned = discoveredUidsRef.current.size;
+    setScanBusResult({ provisioned, unprovisioned });
+    addProvLog(`Scan Bus complete — ${provisioned} provisioned + ${unprovisioned} unprovisioned = ${provisioned + unprovisioned} total`);
+  }, [isConnected, sendMessage, addProvLog]);
 
   const runDiscover = useCallback(async () => {
     if (!isConnected) { toast.error("Connect to the CAN bus first (Connect page)"); return; }
@@ -321,6 +359,7 @@ export default function Provisioning() {
     if (feed.length === 0) return;
     let maxTs = lastProcessedTsRef.current;
     const uidsNow = new Map<string, number>();
+    const pingedNow = new Set<number>();
 
     for (const f of feed) {
       if (f.type !== "rx") continue;
@@ -357,6 +396,8 @@ export default function Provisioning() {
 
         if (cmd === CMD_DISCOVER_RESP && dataBytes.length >= 5) {
           uidsNow.set(uidToHex(dataBytes.slice(1, 5)), frameTs);
+        } else if (cmd === CMD_PING_RESP && dataBytes.length >= 6) {
+          pingedNow.add(dataBytes[5]); // [0xAD][uid0..3][node_id]
         } else if (cmd === CMD_ASSIGN_ACK && dataBytes.length >= 6) {
           const uid = uidToHex(dataBytes.slice(1, 5));
           const newId = dataBytes[5];
@@ -388,6 +429,13 @@ export default function Provisioning() {
       }
     }
     lastProcessedTsRef.current = maxTs;
+    if (pingedNow.size > 0) {
+      setPingedNodeIds((prev) => {
+        const next = new Set(prev);
+        for (const nid of pingedNow) next.add(nid);
+        return next;
+      });
+    }
     if (uidsNow.size > 0) {
       const merged = new Set([...discoveredUidsRef.current.keys(), ...uidsNow.keys()]);
       setDiscoveredUids((prev) => {
@@ -424,6 +472,20 @@ export default function Provisioning() {
         </Badge>
       </div>
 
+      {/* Scan Bus — Ping + Discover combined fleet device count (UI-F-72/73) */}
+      <Card>
+        <CardContent className="p-4 flex flex-wrap items-center gap-3">
+          <Button size="sm" variant="outline" onClick={runScanBus} disabled={scanningBus || !isConnected}>
+            {scanningBus ? "Scanning bus… (3 s)" : "Scan Bus"}
+          </Button>
+          <p className="text-xs text-muted-foreground">
+            {scanBusResult
+              ? `${scanBusResult.provisioned} provisioned + ${scanBusResult.unprovisioned} unprovisioned = ${scanBusResult.provisioned + scanBusResult.unprovisioned} total boards found`
+              : "Combines Ping (already-provisioned boards) with Discover (unprovisioned boards) for a device count that doesn't depend on any board's configured heartbeat period."}
+          </p>
+        </CardContent>
+      </Card>
+
       {/* Steps 1-2-3 */}
       <Card>
         <CardContent className="p-0">
@@ -443,18 +505,29 @@ export default function Provisioning() {
                 </p>
               ) : (
                 <div className="flex flex-wrap gap-1.5">
-                  {[...discoveredUids.keys()].map((uid) => (
-                    <button
-                      key={uid}
-                      onClick={() => setUidInput(uid)}
-                      className={`px-2.5 py-1 rounded-md border text-[11px] font-mono transition-colors ${
-                        uidInput === uid ? "border-primary bg-primary/10 text-primary" : "border-border hover:bg-accent/40"
-                      }`}
-                    >
-                      {uid}
-                    </button>
-                  ))}
+                  {[...discoveredUids.keys()].map((uid) => {
+                    const isSelected = uidInput === uid;
+                    return (
+                      <button
+                        key={uid}
+                        onClick={() => setUidInput(uid)}
+                        className={`flex items-center gap-1.5 px-2.5 py-1 rounded-md border text-[11px] font-mono transition-colors ${
+                          isSelected
+                            ? "border-primary bg-primary text-primary-foreground shadow-sm"
+                            : "border-border hover:bg-accent/40"
+                        }`}
+                      >
+                        {isSelected && <CheckCircle2 className="h-3 w-3" />}
+                        {uid}
+                      </button>
+                    );
+                  })}
                 </div>
+              )}
+              {effectiveUid && (
+                <p className="text-[10px] text-success flex items-center gap-1">
+                  <CheckCircle2 className="h-3 w-3" /> Selected for assignment: {effectiveUid}
+                </p>
               )}
             </div>
 

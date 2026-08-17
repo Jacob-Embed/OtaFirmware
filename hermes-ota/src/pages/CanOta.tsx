@@ -42,7 +42,16 @@ function detectFwVersion(bytes: Uint8Array): { major: number; minor: number; pat
 
 export default function CanOta() {
   const { status: tcpStatus, activeEndpoint } = useTcpStream();
-  const { boards } = useBoards();
+  const { boards, getConfig } = useBoards();
+  // Shows the operator-assigned Board Configuration name instead of the raw
+  // NodeID, falling back to "Node N" for boards that haven't been named.
+  const boardLabelOf = useCallback(
+    (nid: number) => {
+      const name = getConfig(`Node ${nid}`).boardName;
+      return name || `Node ${nid}`;
+    },
+    [getConfig],
+  );
   const {
     otaFileName: fileName, otaFileBytes: fileBytes, otaFwMajor: fwMajor, otaFwMinor: fwMinor,
     setOtaFile, setOtaFwMajor: setFwMajor, setOtaFwMinor: setFwMinor,
@@ -173,7 +182,7 @@ export default function CanOta() {
                       onClick={() => setNodeId(n)}
                       className={`px-2 py-1 rounded border text-[10px] font-mono ${nodeId === n ? "border-primary bg-primary/10 text-primary" : "border-border/30 hover:bg-accent/30"}`}
                     >
-                      Node {n}
+                      {boardLabelOf(n)}
                     </button>
                   ))}
                 </div>
@@ -186,7 +195,7 @@ export default function CanOta() {
                 ? <AlertTriangle className="h-3.5 w-3.5 text-amber-600 shrink-0" />
                 : <CheckCircle2 className="h-3.5 w-3.5 text-success shrink-0" />}
               <span>
-                {installedVersion.node === "broadcast" ? "Last seen" : `Node ${installedVersion.node}`} — running{" "}
+                {installedVersion.node === "broadcast" ? "Last seen" : boardLabelOf(Number(installedVersion.node))} — running{" "}
                 <span className="font-mono font-semibold">v{installedVersion.major}.{installedVersion.minor}</span>{" "}
                 ({installedVersion.isBootloader ? "bootloader — no app installed" : "app"}), hw=0x{installedVersion.hw.toString(16).padStart(2, "0")}
               </span>
