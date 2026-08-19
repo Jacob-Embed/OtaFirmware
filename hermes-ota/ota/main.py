@@ -18,6 +18,7 @@ import logging
 import os
 import sys
 import time
+import urllib.request
 import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -30,6 +31,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
+from . import __version__
 from . import db
 from .auth import create_access_token, get_current_user, get_current_user_ws, hash_password, verify_password
 from . import otp as otp_module
@@ -83,14 +85,33 @@ log = logging.getLogger("ota.main")
 # uvicorn shutdown can't promise with long-lived /ws/bus and /ws/events
 # connections potentially still open.
 _last_heartbeat_ts: Optional[float] = None
-# Generous on purpose: browsers throttle setInterval in a backgrounded tab
-# (the user switching to another window/app, not closing this one), which can
-# easily delay a 3s heartbeat well past 10s with no real intent to close —
-# that was killing the whole app (Postgres included) out from under an
-# active CAN session just from an alt-tab. 30s comfortably survives normal
-# background throttling while still cleaning up an actually-abandoned window
-# reasonably quickly.
-_HEARTBEAT_TIMEOUT_S = 30.0
+# This is the ONLY shutdown signal there is — HermesContext.tsx deliberately
+# does NOT fire an explicit close signal on beforeunload/pagehide (those
+# fire for a plain tab refresh too, not just a real close, and there's no
+# reliable way to tell the two apart from the page's side — see that
+# file's own comment). So every close, real or accidental, is detected
+# purely by this heartbeat lapsing, which puts this constant on both sides
+# of the same trade-off at once:
+#   - Too SHORT: browsers throttle setInterval in a backgrounded tab (the
+#     screen locking/turning off, or switching to another window - not
+#     closing this one); Chrome's "intensive throttling" of hidden tabs can
+#     slow a 3s heartbeat down to roughly once per MINUTE, which blew
+#     straight through the original 30s just from the screen turning off,
+#     killing the whole app (Postgres included) out from under an active
+#     CAN session with nobody having closed anything.
+#   - Too LONG: a genuine, intentional close (clicking the window's X) now
+#     takes this entire window to actually exit, since there is no faster
+#     path - 180s meant a real close could sit visibly in Task Manager for
+#     up to three minutes, which reads as "won't close" even though nothing
+#     is actually broken.
+# 60s is a middle ground: survives a normal screen-lock/alt-tab without
+# false-triggering, while keeping a genuine close from taking more than a
+# minute. It does NOT survive Chrome's most extreme background-throttling
+# case (screen off for several minutes straight) - if that turns out to
+# matter in practice, the real fix is a proper instant-close signal that
+# can tell a real close apart from a refresh, not stretching this number
+# further in either direction.
+_HEARTBEAT_TIMEOUT_S = 60.0
 _shutdown_callback = None  # set by ota.launcher before uvicorn starts — stops the bundled Postgres child process, which os._exit() would otherwise orphan
 
 
@@ -691,6 +712,63 @@ async def health():
         "sessions": len(state.sessions),
         "firmware_loaded": state.active_firmware is not None,
     }
+
+
+_update_cache: Dict[str, Any] = {"checked_at": 0.0, "result": None}
+_UPDATE_CACHE_SECONDS = 3600  # re-check the manifest at most once an hour
+
+
+def _version_tuple(v: str) -> tuple:
+    return tuple(int(p) for p in v.split(".") if p.isdigit())
+
+
+def _fetch_update_manifest(url: str) -> Dict[str, Any]:
+    # urllib handles http://, https://, and ftp:// natively; a bare path with
+    # no "://" (including a UNC path like \\FILESERVER\releases\manifest.json)
+    # is read directly as a local/network filesystem path instead.
+    if "://" in url:
+        with urllib.request.urlopen(url, timeout=5) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    return json.loads(Path(url).read_text(encoding="utf-8"))
+
+
+@app.get("/app/update-check")
+async def update_check():
+    """Phase 1 update notification (see INSTALLER_ARCHITECTURE.md §4). Compares
+    the running version against a manifest published wherever new builds get
+    dropped (LAN share, static HTTP folder, or FTP server) and reports whether
+    a newer build exists. Never downloads or installs anything itself — this
+    only tells the UI whether to show an "update available" banner."""
+    manifest_url = _SETTINGS.update_manifest_url.strip()
+    if not manifest_url:
+        return {"enabled": False}
+
+    now = time.time()
+    cached = _update_cache["result"]
+    if cached is not None and (now - _update_cache["checked_at"]) < _UPDATE_CACHE_SECONDS:
+        return cached
+
+    try:
+        manifest = _fetch_update_manifest(manifest_url)
+        latest = str(manifest.get("latest_version", "")).strip()
+        update_available = bool(latest) and _version_tuple(latest) > _version_tuple(__version__)
+        result: Dict[str, Any] = {
+            "enabled": True,
+            "current_version": __version__,
+            "latest_version": latest or __version__,
+            "update_available": update_available,
+            "windows_installer_url": manifest.get("windows_installer_url"),
+            "linux_installer_url": manifest.get("linux_installer_url"),
+            "notes_url": manifest.get("notes_url"),
+            "released": manifest.get("released"),
+        }
+    except Exception as e:
+        log.warning("Update check failed (%s) — continuing without it", e)
+        result = {"enabled": True, "current_version": __version__, "update_available": False, "error": str(e)}
+
+    _update_cache["result"] = result
+    _update_cache["checked_at"] = now
+    return result
 
 
 @app.post("/app/heartbeat")

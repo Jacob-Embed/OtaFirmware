@@ -97,10 +97,23 @@ class Settings(BaseSettings):
     # (code goes to the address actually being registered).
     otp_static_recipient: str = ""
 
+    # ── Update check (Phase 1 — notify only; see INSTALLER_ARCHITECTURE.md §4) ──
+    # Points at a small JSON manifest describing the latest available release.
+    # Accepts http(s):// , ftp:// , or a plain/UNC filesystem path (e.g. a LAN
+    # share like \\FILESERVER\releases\manifest.json). Leave blank to disable
+    # update checking entirely — the default, so a fresh install with no
+    # release channel configured never tries to reach anywhere.
+    update_manifest_url: str = ""
+
     # Transparently decrypts an "enc:..." value from .env (see
     # _decrypt_if_encrypted above) — a plain, un-prefixed value just passes
-    # through unchanged, so this is fully backward compatible.
-    @field_validator("jwt_secret", "smtp_password", mode="after")
+    # through unchanged, so this is fully backward compatible. Covers every
+    # field that can carry a real credential at rest: the JWT signing key,
+    # the SMTP account's password AND username (an email address is an
+    # identity worth keeping out of plain sight too, not just its password),
+    # and the update manifest URL — which can embed an ftp://user:pass@host
+    # credential directly in the URL itself (see INSTALLER_ARCHITECTURE.md §4).
+    @field_validator("jwt_secret", "smtp_password", "smtp_user", "update_manifest_url", mode="after")
     @classmethod
     def _decrypt_secret(cls, v: str) -> str:
         return _decrypt_if_encrypted(v)

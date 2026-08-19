@@ -1,6 +1,7 @@
 import { SidebarProvider, SidebarTrigger } from "@/components/ui/sidebar";
 import { AppSidebar } from "@/components/AppSidebar";
 import { TopNavbar } from "@/components/TopNavbar";
+import { UpdateBanner } from "@/components/UpdateBanner";
 
 export function DashboardLayout({ children }: { children: React.ReactNode }) {
   return (
@@ -10,6 +11,7 @@ export function DashboardLayout({ children }: { children: React.ReactNode }) {
         <div className="flex-1 flex flex-col min-w-0">
           <TopNavbar />
           <main className="flex-1 p-6 overflow-auto animate-fade-in">
+            <UpdateBanner />
             {children}
           </main>
         </div>

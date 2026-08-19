@@ -1,0 +1,7 @@
+{
+  "latest_version": "2.2.0",
+  "released": "2026-09-01",
+  "windows_installer_url": "http://192.168.1.50:8000/EmbedIOMonitoringSetup-2.2.0.exe",
+  "linux_installer_url": "http://192.168.1.50:8000/embed-io-monitoring_2.2.0_arm64.deb",
+  "notes_url": "http://192.168.1.50:8000/CHANGELOG-2.2.0.md"
+}

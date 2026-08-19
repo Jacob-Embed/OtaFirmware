@@ -103,8 +103,18 @@ def ensure_embedded_postgres(pg_bin: Path) -> str:
     # waiting for EOF that never comes — a silent, CPU-idle hang with no
     # error. pg_ctl already writes everything to log_file via -l, so nothing
     # is lost by sending its own stdout/stderr to DEVNULL instead of a pipe.
+    # -t 120, not the previous 30: a slower machine (older hardware, an
+    # antivirus scanning every new file in real time, less RAM, an HDD
+    # instead of an SSD) can genuinely take longer than 30s for Postgres's
+    # FIRST-time database creation specifically (far more disk I/O than a
+    # normal warm restart) - 30s was tight enough to produce an intermittent,
+    # otherwise-unexplained "Database not reachable" popup on a slower
+    # laptop that a dev machine with a fast SSD never reproduces. There is
+    # no retry if this window is missed, so it needs to be generous rather
+    # than tight - same reasoning as the heartbeat-timeout fix elsewhere in
+    # this app (ota/main.py's _HEARTBEAT_TIMEOUT_S).
     subprocess.run(
-        [str(pg_ctl), "-D", str(data_dir), "-l", str(log_file), "-w", "-t", "30", "start"],
+        [str(pg_ctl), "-D", str(data_dir), "-l", str(log_file), "-w", "-t", "120", "start"],
         check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **_NO_WINDOW_KWARGS,
     )
 

@@ -3,8 +3,9 @@
     python -m ota.encrypt_secret "the-plaintext-value"
 
 Prints an "enc:..." string to paste into .env as the value for
-HERMES_JWT_SECRET or HERMES_SMTP_PASSWORD (config.py transparently decrypts
-these two fields). This only keeps the value out of plain sight for someone
+HERMES_JWT_SECRET, HERMES_SMTP_PASSWORD, HERMES_SMTP_USER, or
+HERMES_UPDATE_MANIFEST_URL (config.py transparently decrypts all four
+fields). This only keeps the value out of plain sight for someone
 opening .env in a text editor — the decryption key ships inside this same
 app, so it does not defend against someone extracting it from the packaged
 exe itself (not achievable for a PyInstaller/Python build; see
